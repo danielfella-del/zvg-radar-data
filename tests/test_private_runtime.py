@@ -176,7 +176,9 @@ class RuntimeTests(unittest.TestCase):
         paths = [f'media/test-{i}/report.pdf' for i in range(6)]
         barrier = threading.Barrier(2)
         lock = threading.Lock()
+        main_thread = threading.get_ident()
         started = 0
+        client = self.client
 
         class Source:
             def download(source_self, path, target):
@@ -189,10 +191,15 @@ class RuntimeTests(unittest.TestCase):
                 Path(target).parent.mkdir(parents=True, exist_ok=True)
                 Path(target).write_bytes(('%PDF-synthetic-' + path).encode())
 
+        class SerialClient:
+            def ensure_media(client_self, path, key):
+                self.assertEqual(threading.get_ident(), main_thread)
+                return client.ensure_media(path, key=key)
+
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             mapping, trusted, count, byte_count = pipeline.bootstrap_media(
-                Source(), self.client, paths, workers=2, progress_every=2)
+                Source(), SerialClient(), paths, workers=2, progress_every=2)
         self.assertEqual(count, len(paths))
         self.assertGreater(byte_count, 0)
         self.assertEqual(set(mapping), set(paths))
@@ -202,6 +209,22 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual([item['media_verified'] for item in progress], [2, 4, 6])
         self.assertTrue(all(item['media_total'] == 6 for item in progress))
         self.assertNotIn('test-', output.getvalue())
+
+    def test_bootstrap_prefetch_cleans_downloads_after_store_failure(self):
+        paths = [f'media/test-{i}/report.pdf' for i in range(2)]
+
+        class Source:
+            def download(source_self, path, target):
+                Path(target).parent.mkdir(parents=True, exist_ok=True)
+                Path(target).write_bytes(b'%PDF-synthetic')
+
+        class FailingClient:
+            def ensure_media(client_self, path, key):
+                raise runtime.RuntimeFailure('Synthetic store failure.')
+
+        with self.assertRaises(runtime.RuntimeFailure):
+            pipeline.bootstrap_media(Source(), FailingClient(), paths, workers=2)
+        self.assertTrue(all(not Path(path).exists() for path in paths))
 
     def test_media_store_failure_is_not_treated_as_absence(self):
         with patch.object(self.client, 'post', side_effect=runtime.RuntimeFailure('Privater Speicher HTTP 503.', status=503)):

@@ -19,6 +19,7 @@ import sys
 import tempfile
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CODE = Path(__file__).resolve().parents[2]
@@ -34,6 +35,8 @@ DIAGNOSTIC_STAGES = frozenset(('initialization', 'health', 'workspace', 'publica
     'snapshot_current', 'snapshot_publish', 'snapshot_verify'))
 _diagnostic_stage = 'initialization'
 _bootstrap_diagnostics = False
+BOOTSTRAP_DOWNLOAD_WORKERS = 4
+BOOTSTRAP_PROGRESS_EVERY = 100
 
 
 def diagnostic_stage(stage, *, verified=False):
@@ -123,6 +126,53 @@ def rewrite_urls(value, mapping):
         if ref:
             return mapping[ref[0]]
     return value
+
+
+def bootstrap_media(source, client, paths, *, workers=BOOTSTRAP_DOWNLOAD_WORKERS,
+                    progress_every=BOOTSTRAP_PROGRESS_EVERY):
+    """Prefetch immutable Git blobs in a bounded window; upload serially."""
+    paths = list(paths)
+    if workers < 1 or progress_every < 1:
+        raise ValueError('Ungültige Bootstrap-Arbeitsgrenze.')
+    mapping, trusted, count, byte_count = {}, {}, 0, 0
+    pending, scheduled = {}, set()
+    iterator = iter(paths)
+
+    def schedule(pool):
+        try:
+            path = next(iterator)
+        except StopIteration:
+            return False
+        scheduled.add(path)
+        pending[path] = pool.submit(source.download, path, path)
+        return True
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(workers, len(paths)) or 1) as pool:
+            for _ in range(min(workers, len(paths))):
+                schedule(pool)
+            while pending:
+                path = next(iter(pending))
+                future = pending.pop(path)
+                diagnostic_stage('media_download')
+                future.result()
+                diagnostic_stage('media_upload')
+                receipt = client.ensure_media(path, key=path)
+                mapping[path] = media_url(path, receipt['sha256'])
+                trusted[path] = {receipt['sha256']}
+                count += 1
+                byte_count += receipt['bytes']
+                Path(path).unlink()
+                scheduled.remove(path)
+                schedule(pool)
+                if count % progress_every == 0 or count == len(paths):
+                    print(json.dumps({'private_runtime_media_progress': 'verified',
+                                      'media_verified': count, 'media_total': len(paths),
+                                      'media_bytes': byte_count}), flush=True)
+    finally:
+        for path in scheduled:
+            Path(path).unlink(missing_ok=True)
+    return mapping, trusted, count, byte_count
 
 
 def refresh_policy(client):
@@ -292,7 +342,10 @@ class BootstrapSource:
         target.parent.mkdir(parents=True, exist_ok=True)
         url = 'https://raw.githubusercontent.com/' + REPOSITORY + '/' + self.sha + '/' + urllib.parse.quote(path, safe='/')
         count = 0
-        with self.opener.open(urllib.request.Request(url, headers={'User-Agent': 'ZVGPro-Private-Migration/1'}), timeout=120) as response, target.open('wb') as output:
+        # A fresh opener keeps concurrent immutable-blob downloads independent;
+        # API requests remain on the serial source-validation opener above.
+        opener = urllib.request.build_opener(NoRedirect())
+        with opener.open(urllib.request.Request(url, headers={'User-Agent': 'ZVGPro-Private-Migration/1'}), timeout=120) as response, target.open('wb') as output:
             for chunk in iter(lambda: response.read(1024 * 1024), b''):
                 count += len(chunk)
                 if count > entry['size']:
@@ -317,17 +370,8 @@ def bootstrap(client, health):
     validate(payload)
     DATA.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
     diagnostic_stage('snapshot_validate', verified=True)
-    mapping, trusted, count, byte_count = {}, {}, 0, 0
-    for path in sorted(references(payload)):
-        diagnostic_stage('media_download')
-        source.download(path, path)
-        diagnostic_stage('media_upload')
-        receipt = client.ensure_media(path, key=path)
-        mapping[path] = media_url(path, receipt['sha256'])
-        trusted[path] = {receipt['sha256']}
-        count += 1
-        byte_count += receipt['bytes']
-        Path(path).unlink()
+    mapping, trusted, count, byte_count = bootstrap_media(
+        source, client, sorted(references(payload)))
     diagnostic_stage('media_verified', verified=True)
     payload = rewrite_urls(payload, mapping)
     DATA.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')

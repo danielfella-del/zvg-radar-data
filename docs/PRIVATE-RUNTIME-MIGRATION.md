@@ -122,6 +122,11 @@ Fotos und personenbezogene Diagnoseausgaben werden nicht mehr eingecheckt.
   Bytezahl und SHA256 bestätigt. `403`, `409`, `429`, `503` und Netzwerkfehler
   werden dabei nicht als fehlende Datei behandelt. Der Snapshot wird zuletzt
   unter Generationsschutz geschrieben; ein Teilimport aktiviert nichts.
+- Die einmalige Medienübernahme lädt eine kleine, fest begrenzte Anzahl
+  unveränderlicher Git-Blob-Dateien parallel vor. Authentifizierte Prüfungen und
+  Uploads zum privaten Speicher bleiben seriell, damit dessen exklusive Sperre
+  nicht umgangen wird. Fortschrittsmeldungen enthalten ausschließlich Summen und
+  Bytezahlen; temporäre Quelldateien werden auch bei einem Abbruch entfernt.
 - Ein Generationskonflikt verlangt einen neuen Export und Abgleich. Niemals
   einen alten Hash oder eine alte Generation als Freigabe wiederverwenden.
 - Bei verlorenem Sync-Abschluss den vorhandenen Importbeleg abfragen; keinen

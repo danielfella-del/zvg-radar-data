@@ -5,12 +5,15 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
 import re
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -25,6 +28,45 @@ from publication_policy import sanitize_payload, _read_private_hashes
 
 REPOSITORY = 'danielfella-del/zvg-radar-data'
 DATA = Path('data/auctions.json')
+DIAGNOSTIC_STAGES = frozenset(('initialization', 'health', 'workspace', 'publication_policy',
+    'bootstrap_guard', 'source_head', 'source_tree', 'snapshot_download', 'snapshot_validate',
+    'media_download', 'media_upload', 'media_verified', 'source_head_recheck',
+    'snapshot_current', 'snapshot_publish', 'snapshot_verify'))
+_diagnostic_stage = 'initialization'
+_bootstrap_diagnostics = False
+
+
+def diagnostic_stage(stage, *, verified=False):
+    """Only fixed stage labels; never pass paths, IDs or remote messages here."""
+    global _diagnostic_stage
+    _diagnostic_stage = stage if stage in DIAGNOSTIC_STAGES else 'unknown'
+    if _bootstrap_diagnostics and verified:
+        print(json.dumps({'private_runtime_gate': _diagnostic_stage, 'status': 'verified'}), flush=True)
+
+
+def report_failure(error):
+    """Whitelist exception metadata without formatting exception values or frames."""
+    known = (RuntimeFailure, urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError,
+             http.client.IncompleteRead, http.client.RemoteDisconnected, http.client.BadStatusLine,
+             ssl.SSLError, ssl.SSLCertVerificationError, socket.gaierror,
+             UnicodeDecodeError, TimeoutError, PermissionError, FileNotFoundError,
+             ConnectionError, OSError, ValueError, TypeError, KeyError, AssertionError, InterruptedError)
+    kind = next((cls.__name__ for cls in known if type(error) is cls), 'OtherException')
+    status = error.code if type(error) is urllib.error.HTTPError else error.status if type(error) is RuntimeFailure else None
+    status = status if type(status) is int and 100 <= status <= 599 else None
+    sources = ('.github/scripts/private-pipeline.py', 'collector/private_runtime.py',
+               'collector/publication_policy.py', '.github/scripts/sync-zvgpro-db.py')
+    allowed = {str(CODE / source): source for source in sources}
+    allowed.update({source: source for source in sources})
+    source, line, frame = 'unknown', None, error.__traceback__
+    while frame is not None:
+        name = frame.tb_frame.f_code.co_filename
+        if name in allowed:
+            source, line = allowed[name], frame.tb_lineno
+        frame = frame.tb_next
+    print('::error::Private Verarbeitung fehlgeschlagen; kein bestätigter Abschluss.', file=sys.stderr)
+    print(json.dumps({'private_runtime_failure': True, 'stage': _diagnostic_stage if _diagnostic_stage in DIAGNOSTIC_STAGES else 'unknown',
+                      'exception': kind, 'source': source, 'line': line, 'http_status': status}), file=sys.stderr)
 
 
 def load_module(name, path):
@@ -214,10 +256,13 @@ class BootstrapSource:
         self.sha = sha
         self.opener = urllib.request.build_opener(NoRedirect())
         self.check_head()
+        diagnostic_stage('source_head', verified=True)
+        diagnostic_stage('source_tree')
         tree = self.api('/git/trees/' + sha + '?recursive=1')
         if tree.get('truncated') is not False or not isinstance(tree.get('tree'), list):
             raise RuntimeFailure('Quellbaum unvollständig; Migration abgebrochen.')
         self.entries = {entry['path']: entry for entry in tree['tree'] if entry.get('type') == 'blob'}
+        diagnostic_stage('source_tree', verified=True)
 
     def api(self, suffix):
         headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'ZVGPro-Private-Migration/1'}
@@ -259,28 +304,42 @@ class BootstrapSource:
 
 
 def bootstrap(client, health):
+    diagnostic_stage('bootstrap_guard')
     if health.get('active'):
         raise RuntimeFailure('Bootstrap nach Aktivierung gesperrt.')
+    diagnostic_stage('source_head')
     source = BootstrapSource(os.environ.get('PRIVATE_RUNTIME_SOURCE_SHA', ''))
+    diagnostic_stage('snapshot_download')
     source.download('data/auctions.json', DATA)
+    diagnostic_stage('snapshot_download', verified=True)
+    diagnostic_stage('snapshot_validate')
     payload = sanitize_payload(json.loads(DATA.read_bytes()))
     validate(payload)
     DATA.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+    diagnostic_stage('snapshot_validate', verified=True)
     mapping, trusted, count, byte_count = {}, {}, 0, 0
     for path in sorted(references(payload)):
+        diagnostic_stage('media_download')
         source.download(path, path)
+        diagnostic_stage('media_upload')
         receipt = client.ensure_media(path, key=path)
         mapping[path] = media_url(path, receipt['sha256'])
         trusted[path] = {receipt['sha256']}
         count += 1
         byte_count += receipt['bytes']
         Path(path).unlink()
+    diagnostic_stage('media_verified', verified=True)
     payload = rewrite_urls(payload, mapping)
     DATA.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+    diagnostic_stage('source_head_recheck')
     source.check_head()
+    diagnostic_stage('source_head_recheck', verified=True)
+    diagnostic_stage('snapshot_current')
     current = client.post({'action': 'snapshot_info'})
+    diagnostic_stage('snapshot_publish')
     receipt = publish(client, current.get('generation', ''), trusted_refs=trusted)
     # Compare every transferred byte again before the separate cutover step.
+    diagnostic_stage('snapshot_verify')
     exported, info = client.snapshot()
     if info['generation'] != receipt['generation'] or digest(exported) != receipt['sha256']:
         raise RuntimeFailure('Privater Bootstrap-Nachweis fehlgeschlagen.')
@@ -289,18 +348,24 @@ def bootstrap(client, health):
 
 
 def main(argv=None):
+    global _bootstrap_diagnostics
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['update', 'enrich', 'sync', 'backfill', 'diagnose-media', 'diagnose-zvg', 'diagnose-sync', 'health', 'bootstrap', 'activate'])
     action = parser.parse_args(argv).action
+    _bootstrap_diagnostics = action == 'bootstrap'
+    diagnostic_stage('initialization')
     published = snapshot_identity(os.environ.get('PRIVATE_RUNTIME_PUBLISHED_GENERATION', ''),
                                   os.environ.get('PRIVATE_RUNTIME_PUBLISHED_SHA256', ''),
                                   optional=True) if action == 'sync' else None
     os.umask(0o077)
+    diagnostic_stage('health')
     client = Client()
     health = client.health(require_active=action not in ('health', 'bootstrap', 'activate'))
+    diagnostic_stage('health', verified=True)
     if action == 'health':
         print(json.dumps({'protocol': 'private-runtime-v1', 'storage_ready': True, 'active': health['active']}))
         return
+    diagnostic_stage('workspace')
     parent = Path(os.environ.get('PRIVATE_RUNTIME_ROOT', tempfile.gettempdir() + '/zvg-private-runtime')).resolve()
     if parent == CODE or CODE in parent.parents:
         raise RuntimeFailure('Privates Laufzeitverzeichnis liegt im öffentlichen Checkout.')
@@ -311,7 +376,9 @@ def main(argv=None):
             os.chdir(temporary)
             Path('data').mkdir()
             Path('media').mkdir()
+            diagnostic_stage('publication_policy')
             refresh_policy(client)
+            diagnostic_stage('publication_policy', verified=True)
             os.environ['ZVGPRO_PRIVATE_RUNTIME'] = '1'
             if action == 'bootstrap':
                 bootstrap(client, health)
@@ -361,7 +428,5 @@ if __name__ == '__main__':
     except BaseException as error:
         if isinstance(error, SystemExit):
             raise
-        # Exceptions from libraries/remote servers may include record data or secrets.
-        label = str(error) if isinstance(error, RuntimeFailure) else 'Private Verarbeitung fehlgeschlagen; kein bestätigter Abschluss.'
-        print('::error::' + label, file=sys.stderr)
+        report_failure(error)
         raise SystemExit(1)

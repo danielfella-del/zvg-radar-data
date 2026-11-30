@@ -2,6 +2,7 @@
 """Synthetic transport/policy/cutover regressions; no production connections."""
 import base64
 import contextlib
+import http.client
 import importlib.util
 import io
 import json
@@ -10,6 +11,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -347,6 +349,67 @@ class RuntimeTests(unittest.TestCase):
             pipeline.main(['sync'])
         sync.assert_called_once_with(self.store.raw)
         self.assertEqual(sum(c['action']=='snapshot_info' for c in self.store.calls),1)
+
+    def test_bootstrap_failure_diagnostics_redact_remote_secrets_and_paths(self):
+        secret = 'SYNTHETIC_SECRET_MUST_NOT_BE_LOGGED'
+        cases = [
+            (urllib.error.HTTPError('https://invalid.example/' + secret, 502, secret, {}, None), 'HTTPError', 502),
+            (http.client.IncompleteRead(secret.encode(), 2000), 'IncompleteRead', None),
+            (json.JSONDecodeError(secret, secret, 0), 'JSONDecodeError', None),
+            (PermissionError(13, secret, '/private/' + secret), 'PermissionError', None),
+            (runtime.RuntimeFailure(secret, status=503), 'RuntimeFailure', 503),
+        ]
+        self.store.active = False
+        os.environ['PRIVATE_RUNTIME_ROOT'] = str(Path('runtime').resolve())
+        os.environ['PRIVATE_RUNTIME_SOURCE_SHA'] = 'a' * 40
+        for error, kind, status in cases:
+            with self.subTest(kind=kind):
+                output, errors = io.StringIO(), io.StringIO()
+                self.store.calls.clear()
+                with patch.object(pipeline, 'Client', return_value=self.client), \
+                        patch.object(pipeline.BootstrapSource, 'api', side_effect=error), \
+                        patch.object(pipeline, 'publish') as publish, patch.object(pipeline, 'sync') as sync, \
+                        contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                    try:
+                        pipeline.main(['bootstrap'])
+                    except BaseException as caught:
+                        pipeline.report_failure(caught)
+                    else:
+                        self.fail('Synthetic source failure must abort bootstrap')
+                publish.assert_not_called()
+                sync.assert_not_called()
+                self.assertEqual([call['action'] for call in self.store.calls], ['health', 'publication_policy'])
+                gates = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertEqual(gates, [{'private_runtime_gate': name, 'status': 'verified'}
+                                         for name in ('health', 'publication_policy')])
+                report = json.loads(errors.getvalue().splitlines()[1])
+                self.assertEqual(report['stage'], 'source_head')
+                self.assertEqual(report['exception'], kind)
+                self.assertEqual(report['http_status'], status)
+                self.assertEqual(report['source'], '.github/scripts/private-pipeline.py')
+                self.assertIsInstance(report['line'], int)
+                combined = output.getvalue() + errors.getvalue()
+                for forbidden in (secret, self.temp.name, 'invalid.example', '/private/'):
+                    self.assertNotIn(forbidden, combined)
+
+    def test_diagnostics_reject_untrusted_exception_names_stage_and_source(self):
+        secret = 'SYNTHETIC_SECRET_MUST_NOT_BE_LOGGED'
+        unusual = type(secret, (Exception,), {})
+        namespace = {'unusual': unusual}
+        exec(compile('def fail():\n raise unusual("' + secret + '")', '/private/' + secret, 'exec'), namespace)
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(pipeline, '_bootstrap_diagnostics', True), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            pipeline.diagnostic_stage(secret, verified=True)
+            try:
+                namespace['fail']()
+            except BaseException as caught:
+                pipeline.report_failure(caught)
+        report = json.loads(errors.getvalue().splitlines()[1])
+        self.assertEqual(report, {'private_runtime_failure': True, 'stage': 'unknown',
+                                 'exception': 'OtherException', 'source': 'unknown', 'line': None, 'http_status': None})
+        self.assertNotIn(secret, output.getvalue() + errors.getvalue())
+        self.assertNotIn('/private/', output.getvalue() + errors.getvalue())
 
 
 if __name__ == '__main__':

@@ -226,6 +226,48 @@ class RuntimeTests(unittest.TestCase):
             pipeline.bootstrap_media(Source(), FailingClient(), paths, workers=2)
         self.assertTrue(all(not Path(path).exists() for path in paths))
 
+    def test_bootstrap_source_retries_transient_get_and_revalidates_blob(self):
+        path, target = 'media/test-1/report.pdf', Path('download.pdf')
+        raw = b'%PDF-synthetic-retry'
+        blob = pipeline.hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
+        source = pipeline.BootstrapSource.__new__(pipeline.BootstrapSource)
+        source.sha = 'a' * 40
+        source.entries = {path: {'size': len(raw), 'sha': blob}}
+        failure = urllib.error.HTTPError('https://example.invalid/redacted', 503, 'unavailable', {}, io.BytesIO())
+
+        class Opener:
+            def __init__(opener_self, result):
+                opener_self.result = result
+
+            def open(opener_self, request, timeout):
+                if isinstance(opener_self.result, BaseException):
+                    raise opener_self.result
+                return opener_self.result
+
+        with patch.object(pipeline.urllib.request, 'build_opener', side_effect=(Opener(failure), Opener(io.BytesIO(raw)))), \
+                patch.object(pipeline.time, 'sleep') as sleep:
+            source.download(path, target)
+        self.assertEqual(target.read_bytes(), raw)
+        sleep.assert_called_once_with(1)
+
+    def test_bootstrap_source_does_not_retry_permanent_http_error(self):
+        path, target = 'media/test-1/report.pdf', Path('download.pdf')
+        source = pipeline.BootstrapSource.__new__(pipeline.BootstrapSource)
+        source.sha = 'a' * 40
+        source.entries = {path: {'size': 1, 'sha': '0' * 40}}
+        failure = urllib.error.HTTPError('https://example.invalid/redacted', 404, 'missing', {}, io.BytesIO())
+
+        class Opener:
+            def open(opener_self, request, timeout):
+                raise failure
+
+        with patch.object(pipeline.urllib.request, 'build_opener', return_value=Opener()) as opener, \
+                patch.object(pipeline.time, 'sleep') as sleep, self.assertRaises(urllib.error.HTTPError):
+            source.download(path, target)
+        self.assertEqual(opener.call_count, 1)
+        sleep.assert_not_called()
+        self.assertFalse(target.exists())
+
     def test_media_store_failure_is_not_treated_as_absence(self):
         with patch.object(self.client, 'post', side_effect=runtime.RuntimeFailure('Privater Speicher HTTP 503.', status=503)):
             with self.assertRaises(runtime.RuntimeFailure):

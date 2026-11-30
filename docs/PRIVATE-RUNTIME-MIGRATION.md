@@ -24,6 +24,16 @@ Fotos und personenbezogene Diagnoseausgaben werden nicht mehr eingecheckt.
 - Collector, Anreicherung, Nachpflege, Sync, Diagnose und Umstellung verwenden
   dieselbe Actions-Concurrency-Gruppe `zvg-data-writer`. Die API-Generationsprüfung
   schützt zusätzlich gegen Schreiber außerhalb dieser Gruppe.
+- Collector, Anreicherung und Nachpflege rufen den DB-Sync direkt als abhängigen
+  Job auf. Die Produzenten geben erst nach bestätigter Veröffentlichung die
+  private Generation und SHA256 weiter. Ihre Sperre gilt nur für den jeweiligen
+  Job und ist vor dem Folgejob freigegeben; der Sync nimmt dieselbe Sperre erneut.
+  Es gibt keine Abhängigkeit vom bisherigen `workflow_run`-Folgeereignis.
+- Ein verspäteter Folgejob exportiert nach Erwerb der Sperre den dann aktuellen
+  privaten Snapshot. Eine überholte Aufrufergeneration ist nur Herkunftsnachweis
+  und erzwingt keinen Rückimport alter Daten. Der ausgewählte Export bleibt für
+  den gesamten DB-Sync bytegenau und durch Generation/SHA256 gebunden. Derselben
+  Generation widersprechende Hashes oder unvollständige Aufruferwerte brechen ab.
 - Die regulären Workflows verlangen eine bestätigte aktive private Speicherung.
   Fehlt sie oder schlägt eine Prüfung fehl, brechen sie ab. Es gibt keinen
   Rückfall auf JSON oder Medien aus GitHub, Actions-Artefakten oder Caches.

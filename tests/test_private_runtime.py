@@ -265,5 +265,89 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(runtime.hydrate_attachment(updated).read_bytes(),new)
 
 
+    def test_successful_producer_outputs_confirmed_private_identity(self):
+        self.store.raw = json.dumps(self.payload()).encode()
+        self.store.generation = 'a'*32
+        output = Path('github-output').resolve()
+        os.environ['GITHUB_OUTPUT'] = str(output)
+        os.environ['PRIVATE_RUNTIME_ROOT'] = str(Path('runtime').resolve())
+        with patch.object(pipeline, 'Client', return_value=self.client), \
+                patch.object(pipeline, 'run_update'), contextlib.redirect_stdout(io.StringIO()):
+            pipeline.main(['update'])
+        self.assertEqual(output.read_text(), 'generation=' + self.store.generation + '\nsha256=' + runtime.digest(self.store.raw) + '\n')
+        self.assertNotEqual(self.store.generation, 'a'*32)
+
+    def test_failed_publish_has_no_success_output(self):
+        self.store.raw = json.dumps(self.payload()).encode()
+        self.store.generation = 'a'*32
+        output = Path('github-output').resolve()
+        os.environ['GITHUB_OUTPUT'] = str(output)
+        os.environ['PRIVATE_RUNTIME_ROOT'] = str(Path('runtime').resolve())
+        with patch.object(pipeline, 'Client', return_value=self.client), \
+                patch.object(pipeline, 'run_update'), \
+                patch.object(pipeline, 'publish', side_effect=runtime.RuntimeFailure('Publication failed.')):
+            with self.assertRaises(runtime.RuntimeFailure):
+                pipeline.main(['update'])
+        self.assertFalse(output.exists())
+
+    def test_delayed_old_producer_syncs_current_export_not_old_snapshot(self):
+        old = json.dumps(self.payload()).encode()
+        current = json.dumps(dict(self.payload(), meta={'count':500, 'version':'current'})).encode()
+        later = json.dumps(dict(self.payload(), meta={'count':500, 'version':'later'})).encode()
+        self.store.raw, self.store.generation = current, 'b'*32
+        os.environ['PRIVATE_RUNTIME_ROOT'] = str(Path('runtime').resolve())
+        os.environ['PRIVATE_RUNTIME_PUBLISHED_GENERATION'] = 'a'*32
+        os.environ['PRIVATE_RUNTIME_PUBLISHED_SHA256'] = runtime.digest(old)
+        output = io.StringIO()
+        def simulate_sync(raw):
+            # A concurrent external publication cannot change already exported bytes.
+            self.store.raw, self.store.generation = later, 'c'*32
+            self.assertEqual(raw, current)
+            return {'ok':True}
+        with patch.object(pipeline, 'Client', return_value=self.client), \
+                patch.object(pipeline, 'sync', side_effect=simulate_sync) as sync, contextlib.redirect_stdout(output):
+            pipeline.main(['sync'])
+        sync.assert_called_once_with(current)
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt['producer_snapshot'], 'superseded')
+        self.assertEqual(receipt['generation'], 'b'*32)
+        self.assertEqual(receipt['sha256'], runtime.digest(current))
+
+    def test_same_generation_with_wrong_hash_never_syncs(self):
+        raw = json.dumps(self.payload()).encode()
+        info = {'generation':'a'*32, 'sha256':runtime.digest(raw)}
+        with patch.object(pipeline, 'sync') as sync:
+            with self.assertRaises(runtime.RuntimeFailure):
+                pipeline.sync_snapshot(raw, info, ('a'*32, '0'*64))
+            sync.assert_not_called()
+
+    def test_corrupt_export_never_syncs(self):
+        with patch.object(pipeline, 'sync') as sync:
+            with self.assertRaises(runtime.RuntimeFailure):
+                pipeline.sync_snapshot(b'wrong', {'generation':'a'*32,'sha256':runtime.digest(b'expected')})
+            sync.assert_not_called()
+
+    def test_partial_or_malformed_caller_identity_rejected_before_network(self):
+        for generation, sha in [('a'*32,''), ('','b'*64), ('bad','b'*64), ('a'*32,'bad')]:
+            os.environ['PRIVATE_RUNTIME_PUBLISHED_GENERATION'] = generation
+            os.environ['PRIVATE_RUNTIME_PUBLISHED_SHA256'] = sha
+            with patch.object(pipeline, 'Client') as client:
+                with self.assertRaises(runtime.RuntimeFailure):
+                    pipeline.main(['sync'])
+                client.assert_not_called()
+
+    def test_scheduled_sync_without_producer_uses_one_verified_export(self):
+        self.store.raw = json.dumps(self.payload()).encode()
+        self.store.generation = 'a'*32
+        os.environ['PRIVATE_RUNTIME_ROOT'] = str(Path('runtime').resolve())
+        os.environ.pop('PRIVATE_RUNTIME_PUBLISHED_GENERATION', None)
+        os.environ.pop('PRIVATE_RUNTIME_PUBLISHED_SHA256', None)
+        with patch.object(pipeline, 'Client', return_value=self.client), \
+                patch.object(pipeline, 'sync') as sync, contextlib.redirect_stdout(io.StringIO()):
+            pipeline.main(['sync'])
+        sync.assert_called_once_with(self.store.raw)
+        self.assertEqual(sum(c['action']=='snapshot_info' for c in self.store.calls),1)
+
+
 if __name__ == '__main__':
     unittest.main()

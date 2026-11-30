@@ -8,15 +8,22 @@ on:
 permissions:
   contents: read
 
-# Readers, writers, diagnostics and migration share one lock. The storage API
-# additionally enforces snapshot generations for writers outside Actions.
-concurrency:
-  group: zvg-data-writer
-  cancel-in-progress: false
-
 jobs:
   update:
-    if: ${{ github.repository == 'danielfella-del/zvg-radar-data' && github.ref == 'refs/heads/main' }}
+    if: >-
+      ${{
+        github.repository == 'danielfella-del/zvg-radar-data' &&
+        github.ref == 'refs/heads/main' &&
+        (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      }}
+    # Job scope releases the lock before the dependent sync acquires it.
+    # All private writers and DB syncs serialize on the same runtime snapshot.
+    concurrency:
+      group: zvg-data-writer
+      cancel-in-progress: false
+    outputs:
+      generation: ${{ steps.published_snapshot.outputs.generation }}
+      sha256: ${{ steps.published_snapshot.outputs.sha256 }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -45,6 +52,7 @@ jobs:
         run: bash scripts/test-offline.sh
 
       - name: Privaten Laufzeitbestand verarbeiten
+        id: published_snapshot
         env:
           PRIVATE_RUNTIME_ROOT: ${{ runner.temp }}/zvg-private-runtime
           ZVGPRO_DB_SYNC_TOKEN: ${{ secrets.ZVGPRO_DB_SYNC_TOKEN }}
@@ -79,3 +87,21 @@ jobs:
           elif path.exists():
               shutil.rmtree(path)
           PY
+
+  sync:
+    name: Privaten Datenstand mit ZVGPro synchronisieren
+    needs: update
+    if: >-
+      ${{
+        github.repository == 'danielfella-del/zvg-radar-data' &&
+        github.ref == 'refs/heads/main' &&
+        (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/sync-zvgpro-db.yml
+    with:
+      published_generation: ${{ needs.update.outputs.generation }}
+      published_sha256: ${{ needs.update.outputs.sha256 }}
+    secrets:
+      ZVGPRO_DB_SYNC_TOKEN: ${{ secrets.ZVGPRO_DB_SYNC_TOKEN }}

@@ -149,6 +149,37 @@ def sync(raw):
     return module.run(raw, module.make_post(os.environ['ZVGPRO_DB_SYNC_TOKEN']))
 
 
+def snapshot_identity(generation, sha256, *, optional=False):
+    if optional and generation == '' and sha256 == '':
+        return None
+    if (not re.fullmatch(r'[0-9a-f]{32}', generation)
+            or not re.fullmatch(r'[0-9a-f]{64}', sha256)):
+        raise RuntimeFailure('Ungültige private Aufrufergeneration; kein DB-Sync.')
+    return generation, sha256
+
+
+def published_output(receipt):
+    generation, sha256 = snapshot_identity(receipt.get('generation', ''), receipt.get('sha256', ''))
+    output = os.environ.get('GITHUB_OUTPUT')
+    if output:
+        with open(output, 'a', encoding='utf-8') as stream:
+            stream.write(f'generation={generation}\nsha256={sha256}\n')
+
+
+def sync_snapshot(raw, info, published=None):
+    """Sync the latest export selected after the shared job lock, never old caller bytes."""
+    selected = snapshot_identity(info.get('generation', ''), info.get('sha256', ''))
+    if digest(raw) != selected[1]:
+        raise RuntimeFailure('Privater Sync-Snapshot stimmt nicht mit seinem Hash überein.')
+    if published and published[0] == selected[0] and published[1] != selected[1]:
+        raise RuntimeFailure('Privater Aufruferhash widerspricht der gespeicherten Generation.')
+    status = 'not_supplied' if published is None else 'selected' if published == selected else 'superseded'
+    print(json.dumps({'private_sync_snapshot': 'verified', 'generation': selected[0],
+                      'sha256': selected[1], 'producer_snapshot': status}))
+    # The bytes are immutable after export, even if another client publishes later.
+    return sync(raw)
+
+
 def run_update():
     shutil.copyfile(DATA, 'before.json')
     command('collect.py', '--output', str(DATA))
@@ -261,6 +292,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['update', 'enrich', 'sync', 'backfill', 'diagnose-media', 'diagnose-zvg', 'diagnose-sync', 'health', 'bootstrap', 'activate'])
     action = parser.parse_args(argv).action
+    published = snapshot_identity(os.environ.get('PRIVATE_RUNTIME_PUBLISHED_GENERATION', ''),
+                                  os.environ.get('PRIVATE_RUNTIME_PUBLISHED_SHA256', ''),
+                                  optional=True) if action == 'sync' else None
     os.umask(0o077)
     client = Client()
     health = client.health(require_active=action not in ('health', 'bootstrap', 'activate'))
@@ -299,7 +333,7 @@ def main(argv=None):
                     raise RuntimeFailure('Private Aktivierung nicht bestätigt.')
                 print(json.dumps({'activation': 'verified', 'generation': info['generation'], 'sha256': info['sha256']}))
             elif action == 'sync':
-                sync(raw)
+                sync_snapshot(raw, info, published)
             elif action.startswith('diagnose-'):
                 print(json.dumps({'private_diagnostic': 'verified', 'records': len(payload['results']), 'sha256': info['sha256']}))
             else:
@@ -311,7 +345,8 @@ def main(argv=None):
                     module = load_module('private_backfill', CODE / '.github/scripts/backfill-documents.py')
                     with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
                         module.run(DATA.resolve(), Path('diagnostics/backfill'), module.target_ids(os.environ.get('ZVG_BACKFILL_IDS', '')))
-                publish(client, info['generation'], trusted_refs=references(payload))
+                receipt = publish(client, info['generation'], trusted_refs=references(payload))
+                published_output(receipt)
         finally:
             os.chdir(previous_cwd)
 

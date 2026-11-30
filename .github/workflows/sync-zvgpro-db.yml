@@ -2,44 +2,38 @@ name: ZVGPro MariaDB synchronisieren
 
 on:
   workflow_dispatch:
-  workflow_run:
-    workflows:
-      - ZVG Daten stündlich aktualisieren
-      - ZVG Dossiers und Medien anreichern
-      - ZVG Dokumente gezielt nachpflegen
-    types: [completed]
-    branches: [main]
+  workflow_call:
+    inputs:
+      published_generation:
+        description: Private snapshot generation confirmed by the trusted producer.
+        required: true
+        type: string
+      published_sha256:
+        description: SHA256 of the exact private snapshot confirmed by the producer.
+        required: true
+        type: string
+    secrets:
+      ZVGPRO_DB_SYNC_TOKEN:
+        required: true
   schedule:
     - cron: '7,22,37,52 * * * *'
 
 permissions:
   contents: read
 
-# Readers, writers, diagnostics and migration share one lock. The storage API
-# additionally enforces snapshot generations for writers outside Actions.
-concurrency:
-  group: zvg-data-writer
-  cancel-in-progress: false
-
 jobs:
   sync:
     if: >-
-      ${{ github.repository == 'danielfella-del/zvg-radar-data' &&
+      ${{
+        github.repository == 'danielfella-del/zvg-radar-data' &&
         github.ref == 'refs/heads/main' &&
-        (
-          github.event_name == 'schedule' ||
-          github.event_name == 'workflow_dispatch' ||
-          (
-            github.event_name == 'workflow_run' &&
-            github.event.workflow_run.conclusion == 'success' &&
-            github.event.workflow_run.head_branch == 'main' &&
-            github.event.workflow_run.head_repository.full_name == github.repository &&
-            (
-              github.event.workflow_run.event == 'schedule' ||
-              github.event.workflow_run.event == 'workflow_dispatch'
-            )
-          )
-        ) }}
+        (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      }}
+    # Job scope releases the lock before the dependent sync acquires it.
+    # All private writers and DB syncs serialize on the same runtime snapshot.
+    concurrency:
+      group: zvg-data-writer
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -68,6 +62,8 @@ jobs:
         env:
           PRIVATE_RUNTIME_ROOT: ${{ runner.temp }}/zvg-private-runtime
           ZVGPRO_DB_SYNC_TOKEN: ${{ secrets.ZVGPRO_DB_SYNC_TOKEN }}
+          PRIVATE_RUNTIME_PUBLISHED_GENERATION: ${{ inputs.published_generation }}
+          PRIVATE_RUNTIME_PUBLISHED_SHA256: ${{ inputs.published_sha256 }}
         run: python .github/scripts/private-pipeline.py sync
 
       - name: Temporäre Laufzeitdaten entfernen

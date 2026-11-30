@@ -39,7 +39,6 @@ _bootstrap_diagnostics = False
 BOOTSTRAP_DOWNLOAD_WORKERS = 4
 BOOTSTRAP_PROGRESS_EVERY = 100
 BOOTSTRAP_DOWNLOAD_ATTEMPTS = 5
-BOOTSTRAP_TRANSIENT_HTTP = frozenset((408, 429, 500, 502, 503, 504))
 
 
 def diagnostic_stage(stage, *, verified=False):
@@ -369,7 +368,7 @@ class BootstrapSource:
                     error.close()
                 except (OSError, http.client.IncompleteRead):
                     pass
-                retry = status in BOOTSTRAP_TRANSIENT_HTTP
+                retry = status in (408, 429) or 500 <= status <= 599
                 if not retry or attempt + 1 == BOOTSTRAP_DOWNLOAD_ATTEMPTS:
                     raise
             except transient:

@@ -16,6 +16,7 @@ PROTOCOL = 'private-runtime-v1'
 ENDPOINT = 'https://zvgpro.de/api/runtime-storage.php'
 MEDIA_ENDPOINT = 'https://zvgpro.de/api/media.php'
 CHUNK_BYTES = 65536
+UPLOAD_CHUNK_BYTES = 49152
 MAX_SNAPSHOT = 256 * 1024 * 1024
 MAX_MEDIA = 180 * 1024 * 1024
 HASH = re.compile(r'[0-9a-f]{64}')
@@ -25,9 +26,10 @@ PART = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,159}')
 class RuntimeFailure(RuntimeError):
     """Messages must contain only fixed labels and safe numeric status codes."""
 
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, operation=None):
         super().__init__(message)
         self.status = status
+        self.operation = operation
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -124,10 +126,12 @@ class Client:
                     error.close()
                     # Never retry ambiguous non-idempotent begin/commit requests.
                     if status < 500 or payload['action'] in ('upload_begin', 'upload_commit', 'activate'):
-                        raise RuntimeFailure(f'Privater Speicher HTTP {status}.', status=status) from None
+                        raise RuntimeFailure(f'Privater Speicher HTTP {status}.', status=status,
+                                             operation=payload['action']) from None
                 except (OSError, ValueError, urllib.error.URLError):
                     if payload['action'] in ('upload_begin', 'upload_commit', 'activate'):
-                        raise RuntimeFailure('Private Operation ohne bestätigte Antwort.') from None
+                        raise RuntimeFailure('Private Operation ohne bestätigte Antwort.',
+                                             operation=payload['action']) from None
                 if attempt < 2:
                     time.sleep(attempt + 1)
             raise RuntimeFailure('Privater Speicher nicht erreichbar.')
@@ -204,11 +208,16 @@ class Client:
             payload['object_id'], payload['filename'] = media_key(key)
         begin = self.post(payload)
         upload_id = begin.get('upload_id')
-        if not isinstance(upload_id, str) or not re.fullmatch(r'[0-9a-f]{32}', upload_id) or begin.get('chunk_bytes') != CHUNK_BYTES:
+        server_chunk_bytes = begin.get('chunk_bytes')
+        if (not isinstance(upload_id, str) or not re.fullmatch(r'[0-9a-f]{32}', upload_id)
+                or type(server_chunk_bytes) is not int or not 1 <= server_chunk_bytes <= CHUNK_BYTES):
             raise RuntimeFailure('Privater Upload wurde nicht gültig begonnen.')
+        # Keep JSON request bodies comfortably below the application and hosting
+        # transport limits. 49152 bytes encode to exactly 65536 Base64 bytes.
+        upload_chunk_bytes = min(server_chunk_bytes, UPLOAD_CHUNK_BYTES)
         offset = 0
         with path.open('rb') as stream:
-            for chunk in iter(lambda: stream.read(CHUNK_BYTES), b''):
+            for chunk in iter(lambda: stream.read(upload_chunk_bytes), b''):
                 reply = self.post(dict(action='upload_chunk', upload_id=upload_id, offset=offset,
                                        data=base64.b64encode(chunk).decode(), sha256=digest(chunk)))
                 if reply.get('received_bytes') != offset + len(chunk):

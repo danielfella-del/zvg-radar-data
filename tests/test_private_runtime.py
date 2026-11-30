@@ -130,6 +130,14 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(receipt['sha256'], info['sha256'])
         self.assertGreater(sum(c['action']=='upload_chunk' for c in self.store.calls), 2)
 
+    def test_upload_chunks_stay_below_transport_boundary(self):
+        raw = b'x' * (runtime.UPLOAD_CHUNK_BYTES * 2 + 17)
+        self.client.upload(self.source(raw), 'snapshot', expected_generation='')
+        chunks = [base64.b64decode(c['data']) for c in self.store.calls if c['action']=='upload_chunk']
+        self.assertEqual([len(chunk) for chunk in chunks],
+                         [runtime.UPLOAD_CHUNK_BYTES, runtime.UPLOAD_CHUNK_BYTES, 17])
+        self.assertTrue(all(len(chunk) <= runtime.CHUNK_BYTES for chunk in chunks))
+
     def test_snapshot_compare_and_swap_does_not_overwrite(self):
         self.client.upload(self.source(b'old'), 'snapshot', expected_generation='')
         with self.assertRaises(runtime.RuntimeFailure):
@@ -483,6 +491,7 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(report['stage'], 'source_head')
                 self.assertEqual(report['exception'], kind)
                 self.assertEqual(report['http_status'], status)
+                self.assertIsNone(report['operation'])
                 self.assertEqual(report['source'], '.github/scripts/private-pipeline.py')
                 self.assertIsInstance(report['line'], int)
                 combined = output.getvalue() + errors.getvalue()
@@ -503,10 +512,24 @@ class RuntimeTests(unittest.TestCase):
             except BaseException as caught:
                 pipeline.report_failure(caught)
         report = json.loads(errors.getvalue().splitlines()[1])
-        self.assertEqual(report, {'private_runtime_failure': True, 'stage': 'unknown',
+        self.assertEqual(report, {'private_runtime_failure': True, 'stage': 'unknown', 'operation': None,
                                  'exception': 'OtherException', 'source': 'unknown', 'line': None, 'http_status': None})
         self.assertNotIn(secret, output.getvalue() + errors.getvalue())
         self.assertNotIn('/private/', output.getvalue() + errors.getvalue())
+
+    def test_diagnostics_allow_only_fixed_private_operation(self):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            pipeline.report_failure(runtime.RuntimeFailure('redacted', status=400,
+                                                            operation='upload_chunk'))
+        report = json.loads(errors.getvalue().splitlines()[1])
+        self.assertEqual(report['operation'], 'upload_chunk')
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            pipeline.report_failure(runtime.RuntimeFailure('redacted', status=400,
+                                                            operation='secret-operation'))
+        report = json.loads(errors.getvalue().splitlines()[1])
+        self.assertIsNone(report['operation'])
 
 
 if __name__ == '__main__':

@@ -4,8 +4,12 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
-      published_sha:
-        description: Commit successfully published by the trusted producer.
+      published_generation:
+        description: Private snapshot generation confirmed by the trusted producer.
+        required: true
+        type: string
+      published_sha256:
+        description: SHA256 of the exact private snapshot confirmed by the producer.
         required: true
         type: string
     secrets:
@@ -19,65 +23,58 @@ permissions:
 
 jobs:
   sync:
-    # A reusable workflow inherits its caller's event and ref.
     if: >-
       ${{
         github.repository == 'danielfella-del/zvg-radar-data' &&
         github.ref == 'refs/heads/main' &&
         (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       }}
+    # Job scope releases the lock before the dependent sync acquires it.
+    # All private writers and DB syncs serialize on the same runtime snapshot.
     concurrency:
-      group: zvgpro-mariadb-sync
+      group: zvg-data-writer
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Aufrufer-Snapshot prüfen
-        env:
-          PUBLISHED_SHA: ${{ inputs.published_sha }}
-        shell: bash
-        run: |
-          if [[ -n "$PUBLISHED_SHA" && ! "$PUBLISHED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Ungültiger Aufrufer-Commit; kein DB-Sync."
-            exit 1
-          fi
-
-      - name: Aktuellen Main-Snapshot nach Erwerb der Sync-Sperre laden
+      - name: Nur Pipeline-Code laden
         uses: actions/checkout@v4
         with:
-          # Resolve main only now: a queued caller must never roll back newer data.
-          # Data, publication policy and sync client all come from this one checkout.
+          # Resolve the reviewed main code only after the shared writer lock.
           ref: main
           fetch-depth: 1
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /data/auctions.json
-            /.github/scripts/sync-zvgpro-db.py
-            /collector/publication_policy.py
+            /.github/scripts/
+            /collector/
+            /scripts/
+            /tests/
 
-      - name: Unveränderlichen Snapshot prüfen und bereitstellen
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Abhängigkeiten installieren
+        run: pip install --disable-pip-version-check -r collector/requirements.txt
+      - name: Unveränderlichen privaten Snapshot vollständig synchronisieren
         env:
-          PUBLISHED_SHA: ${{ inputs.published_sha }}
+          PRIVATE_RUNTIME_ROOT: ${{ runner.temp }}/zvg-private-runtime
+          ZVGPRO_DB_SYNC_TOKEN: ${{ secrets.ZVGPRO_DB_SYNC_TOKEN }}
+          PRIVATE_RUNTIME_PUBLISHED_GENERATION: ${{ inputs.published_generation }}
+          PRIVATE_RUNTIME_PUBLISHED_SHA256: ${{ inputs.published_sha256 }}
+        run: python .github/scripts/private-pipeline.py sync
+
+      - name: Temporäre Laufzeitdaten entfernen
+        if: always()
         shell: bash
         run: |
-          snapshot_sha="$(git rev-parse HEAD)"
-          if [[ ! "$snapshot_sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Ungültiger Main-Snapshot; kein DB-Sync."
-            exit 1
-          fi
-          printf 'DB-Sync Snapshot: %s\n' "$snapshot_sha"
-          if [[ -n "$PUBLISHED_SHA" && "$PUBLISHED_SHA" != "$snapshot_sha" ]]; then
-            printf 'Aufrufer-Snapshot %s wurde durch aktuellen Main %s überholt.\n' "$PUBLISHED_SHA" "$snapshot_sha"
-          fi
-          python3 collector/publication_policy.py --check
-          cp data/auctions.json auctions.json
-          cp .github/scripts/sync-zvgpro-db.py sync-zvgpro-db.py
-          test -s auctions.json
-          test -s sync-zvgpro-db.py
-
-      - name: PHP-Protokoll prüfen und MariaDB vollständig synchronisieren
-        env:
-          ZVGPRO_DB_SYNC_TOKEN: ${{ secrets.ZVGPRO_DB_SYNC_TOKEN }}
-        shell: bash
-        run: python sync-zvgpro-db.py
+          python3 - <<'PY'
+          import os, pathlib, shutil
+          path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'zvg-private-runtime'
+          if path.is_symlink():
+              path.unlink()
+          elif path.exists():
+              shutil.rmtree(path)
+          PY

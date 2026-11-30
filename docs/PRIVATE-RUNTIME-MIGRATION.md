@@ -132,6 +132,10 @@ Fotos und personenbezogene Diagnoseausgaben werden nicht mehr eingecheckt.
   Teilkopie wird vorher entfernt und der erfolgreiche Abruf erneut vollständig
   gegen bestätigte Bytezahl und Git-Blob-SHA geprüft. Dauerhafte `4xx`-Antworten
   und private Schreiboperationen werden nicht auf diese Weise wiederholt.
+- Upload-Blöcke bleiben bewusst unterhalb der vom Dienst gemeldeten Obergrenze;
+  ihre Base64-JSON-Anfragen liegen damit mit Reserve unter dem Anwendungs- und
+  Hosting-Transportlimit. Fehlerbelege nennen nur die feste Operation und den
+  HTTP-Status, niemals Antwortkörper, Zugangsdaten oder Objektbezeichner.
 - Ein Generationskonflikt verlangt einen neuen Export und Abgleich. Niemals
   einen alten Hash oder eine alte Generation als Freigabe wiederverwenden.
 - Bei verlorenem Sync-Abschluss den vorhandenen Importbeleg abfragen; keinen

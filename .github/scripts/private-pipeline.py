@@ -59,6 +59,10 @@ def report_failure(error):
     kind = next((cls.__name__ for cls in known if type(error) is cls), 'OtherException')
     status = error.code if type(error) is urllib.error.HTTPError else error.status if type(error) is RuntimeFailure else None
     status = status if type(status) is int and 100 <= status <= 599 else None
+    operations = frozenset(('health', 'publication_policy', 'snapshot_info', 'snapshot_chunk',
+                            'upload_begin', 'upload_chunk', 'upload_commit', 'media_info',
+                            'media_chunk', 'media_list', 'activate'))
+    operation = error.operation if type(error) is RuntimeFailure and error.operation in operations else None
     sources = ('.github/scripts/private-pipeline.py', 'collector/private_runtime.py',
                'collector/publication_policy.py', '.github/scripts/sync-zvgpro-db.py')
     allowed = {str(CODE / source): source for source in sources}
@@ -71,7 +75,8 @@ def report_failure(error):
         frame = frame.tb_next
     print('::error::Private Verarbeitung fehlgeschlagen; kein bestätigter Abschluss.', file=sys.stderr)
     print(json.dumps({'private_runtime_failure': True, 'stage': _diagnostic_stage if _diagnostic_stage in DIAGNOSTIC_STAGES else 'unknown',
-                      'exception': kind, 'source': source, 'line': line, 'http_status': status}), file=sys.stderr)
+                      'operation': operation, 'exception': kind, 'source': source,
+                      'line': line, 'http_status': status}), file=sys.stderr)
 
 
 def load_module(name, path):

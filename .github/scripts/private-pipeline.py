@@ -17,6 +17,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -37,6 +38,7 @@ _diagnostic_stage = 'initialization'
 _bootstrap_diagnostics = False
 BOOTSTRAP_DOWNLOAD_WORKERS = 4
 BOOTSTRAP_PROGRESS_EVERY = 100
+BOOTSTRAP_DOWNLOAD_ATTEMPTS = 5
 
 
 def diagnostic_stage(stage, *, verified=False):
@@ -337,23 +339,43 @@ class BootstrapSource:
         maximum = MAX_SNAPSHOT if path == 'data/auctions.json' else MAX_MEDIA
         if not entry or type(entry.get('size')) is not int or not 0 < entry['size'] <= maximum:
             raise RuntimeFailure('Quellmedium fehlt oder überschreitet das Limit.')
-        sha = hashlib.sha1(b'blob ' + str(entry['size']).encode() + b'\0')
         target = Path(target)
         target.parent.mkdir(parents=True, exist_ok=True)
         url = 'https://raw.githubusercontent.com/' + REPOSITORY + '/' + self.sha + '/' + urllib.parse.quote(path, safe='/')
-        count = 0
-        # A fresh opener keeps concurrent immutable-blob downloads independent;
-        # API requests remain on the serial source-validation opener above.
-        opener = urllib.request.build_opener(NoRedirect())
-        with opener.open(urllib.request.Request(url, headers={'User-Agent': 'ZVGPro-Private-Migration/1'}), timeout=120) as response, target.open('wb') as output:
-            for chunk in iter(lambda: response.read(1024 * 1024), b''):
-                count += len(chunk)
-                if count > entry['size']:
-                    raise RuntimeFailure('Quelldatei überschreitet bestätigte Größe.')
-                sha.update(chunk)
-                output.write(chunk)
-        if count != entry['size'] or sha.hexdigest() != entry['sha']:
-            raise RuntimeFailure('Quellobjekt ist nicht unverändert bestätigt.')
+        transient = (urllib.error.URLError, TimeoutError, ConnectionError,
+                     http.client.IncompleteRead, http.client.RemoteDisconnected,
+                     http.client.BadStatusLine, ssl.SSLError)
+        for attempt in range(BOOTSTRAP_DOWNLOAD_ATTEMPTS):
+            sha = hashlib.sha1(b'blob ' + str(entry['size']).encode() + b'\0')
+            count = 0
+            # A fresh opener keeps concurrent immutable-blob downloads independent;
+            # API requests remain on the serial source-validation opener above.
+            opener = urllib.request.build_opener(NoRedirect())
+            try:
+                with opener.open(urllib.request.Request(url, headers={'User-Agent': 'ZVGPro-Private-Migration/1'}), timeout=120) as response, target.open('wb') as output:
+                    for chunk in iter(lambda: response.read(1024 * 1024), b''):
+                        count += len(chunk)
+                        if count > entry['size']:
+                            raise RuntimeFailure('Quelldatei überschreitet bestätigte Größe.')
+                        sha.update(chunk)
+                        output.write(chunk)
+                if count != entry['size'] or sha.hexdigest() != entry['sha']:
+                    raise RuntimeFailure('Quellobjekt ist nicht unverändert bestätigt.')
+                return
+            except urllib.error.HTTPError as error:
+                status = error.code
+                try:
+                    error.close()
+                except (OSError, http.client.IncompleteRead):
+                    pass
+                retry = status in (408, 429) or 500 <= status <= 599
+                if not retry or attempt + 1 == BOOTSTRAP_DOWNLOAD_ATTEMPTS:
+                    raise
+            except transient:
+                if attempt + 1 == BOOTSTRAP_DOWNLOAD_ATTEMPTS:
+                    raise
+            target.unlink(missing_ok=True)
+            time.sleep(2 ** attempt)
 
 
 def bootstrap(client, health):

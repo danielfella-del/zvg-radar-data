@@ -127,6 +127,11 @@ Fotos und personenbezogene Diagnoseausgaben werden nicht mehr eingecheckt.
   Uploads zum privaten Speicher bleiben seriell, damit dessen exklusive Sperre
   nicht umgangen wird. Fortschrittsmeldungen enthalten ausschließlich Summen und
   Bytezahlen; temporäre Quelldateien werden auch bei einem Abbruch entfernt.
+- Vorübergehende `408`-, `429`- und `5xx`-Antworten sowie Transportabbrüche beim
+  unveränderlichen Git-GET werden begrenzt mit wachsender Pause wiederholt. Jede
+  Teilkopie wird vorher entfernt und der erfolgreiche Abruf erneut vollständig
+  gegen bestätigte Bytezahl und Git-Blob-SHA geprüft. Dauerhafte `4xx`-Antworten
+  und private Schreiboperationen werden nicht auf diese Weise wiederholt.
 - Ein Generationskonflikt verlangt einen neuen Export und Abgleich. Niemals
   einen alten Hash oder eine alte Generation als Freigabe wiederverwenden.
 - Bei verlorenem Sync-Abschluss den vorhandenen Importbeleg abfragen; keinen

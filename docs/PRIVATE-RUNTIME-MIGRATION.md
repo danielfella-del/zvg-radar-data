@@ -137,7 +137,10 @@ Fotos und personenbezogene Diagnoseausgaben werden nicht mehr eingecheckt.
   achtmal mit wachsender, auf 30 Sekunden begrenzter Pause versucht werden;
   die Abschlussdiagnose behält dabei feste Operation und letzten HTTP-Status
   ohne Antwortkörper. Das längere Fenster deckt auch einen belegten
-  vorübergehenden Transportausfall der reinen Health-Abfrage ab.
+  vorübergehenden Transportausfall der reinen Health-Abfrage ab. Eine
+  vorübergehende `409`-Speichersperre wird nur bei Leseoperationen wiederholt,
+  deren Protokoll keinen fachlichen `409`-Konflikt kennt. Generations- und
+  Uploadkonflikte brechen weiterhin sofort ab.
 - Upload-Blöcke bleiben bewusst unterhalb der vom Dienst gemeldeten Obergrenze;
   ihre Base64-JSON-Anfragen liegen damit mit Reserve unter dem Anwendungs- und
   Hosting-Transportlimit. Fehlerbelege nennen nur die feste Operation und den

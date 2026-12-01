@@ -133,9 +133,11 @@ Fotos und personenbezogene Diagnoseausgaben werden nicht mehr eingecheckt.
   gegen bestätigte Bytezahl und Git-Blob-SHA geprüft. Dauerhafte `4xx`-Antworten
   und nicht idempotente Privatoperationen (`upload_begin`, `upload_commit` und
   `activate`) werden nicht auf diese Weise wiederholt. Sichere Leseoperationen
-  und der serverseitig wiederholbar geprüfte Upload-Block dürfen begrenzt mit
-  wachsender Pause erneut versucht werden; die Abschlussdiagnose behält dabei
-  feste Operation und letzten HTTP-Status ohne Antwortkörper.
+  und der serverseitig wiederholbar geprüfte Upload-Block dürfen höchstens
+  achtmal mit wachsender, auf 30 Sekunden begrenzter Pause versucht werden;
+  die Abschlussdiagnose behält dabei feste Operation und letzten HTTP-Status
+  ohne Antwortkörper. Das längere Fenster deckt auch einen belegten
+  vorübergehenden Transportausfall der reinen Health-Abfrage ab.
 - Upload-Blöcke bleiben bewusst unterhalb der vom Dienst gemeldeten Obergrenze;
   ihre Base64-JSON-Anfragen liegen damit mit Reserve unter dem Anwendungs- und
   Hosting-Transportlimit. Fehlerbelege nennen nur die feste Operation und den

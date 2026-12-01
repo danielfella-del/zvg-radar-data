@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: 'bootstrap: privaten Bestand vorbereiten; activate: geprüft synchronisieren und aktivieren'
+        description: 'bootstrap: Bestand vorbereiten; activate: synchronisieren/aktivieren; health: Status nur lesen'
         required: true
         default: bootstrap
         type: choice
-        options: [bootstrap, activate]
+        options: [bootstrap, activate, health]
       source_sha:
         description: 'Nur bootstrap: frisch geprüfter vollständiger Commit-SHA des bisherigen Datenstands'
         required: false
@@ -78,6 +78,13 @@ jobs:
           PRIVATE_RUNTIME_GENERATION: ${{ inputs.generation }}
           PRIVATE_RUNTIME_SHA256: ${{ inputs.sha256 }}
         run: python .github/scripts/private-pipeline.py activate
+
+      - name: Privaten Aktivstatus nur lesen
+        if: inputs.operation == 'health'
+        env:
+          PRIVATE_RUNTIME_ROOT: ${{ runner.temp }}/zvg-private-runtime
+          ZVGPRO_DB_SYNC_TOKEN: ${{ secrets.ZVGPRO_DB_SYNC_TOKEN }}
+        run: python .github/scripts/private-pipeline.py health
 
       - name: Temporäre Laufzeitdaten entfernen
         if: always()

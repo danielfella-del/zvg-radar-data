@@ -19,7 +19,8 @@ CHUNK_BYTES = 65536
 UPLOAD_CHUNK_BYTES = 49152
 PRIVATE_RETRY_ATTEMPTS = 8
 PRIVATE_RETRY_MAX_DELAY = 30
-MEDIA_LIST_LIMIT = 500
+MEDIA_LIST_LIMIT = 100
+MEDIA_LIST_MIN_LIMIT = 25
 MEDIA_LIST_MAX_PAGES = 1000
 MAX_SNAPSHOT = 256 * 1024 * 1024
 MAX_MEDIA = 180 * 1024 * 1024
@@ -208,12 +209,23 @@ class Client:
 
     def media_inventory(self):
         """Return the bounded, validated latest private-media inventory."""
-        inventory, cursor = {}, '0'
-        for _ in range(MEDIA_LIST_MAX_PAGES):
-            reply = self.post({'action': 'media_list', 'cursor': cursor,
-                               'limit': MEDIA_LIST_LIMIT})
+        inventory, cursor, page_limit, pages = {}, '0', MEDIA_LIST_LIMIT, 0
+        while pages < MEDIA_LIST_MAX_PAGES:
+            try:
+                reply = self.post({'action': 'media_list', 'cursor': cursor,
+                                   'limit': page_limit})
+            except RuntimeFailure as error:
+                # Large directory pages can exceed shared-hosting execution
+                # limits without producing an HTTP response. Retry the same
+                # read-only cursor once with a much smaller server workload.
+                if (page_limit == MEDIA_LIST_MIN_LIMIT
+                        or (error.status is not None and error.status < 500)):
+                    raise
+                page_limit = MEDIA_LIST_MIN_LIMIT
+                continue
+            pages += 1
             items = reply.get('items')
-            if not isinstance(items, list) or len(items) > MEDIA_LIST_LIMIT:
+            if not isinstance(items, list) or len(items) > page_limit:
                 raise RuntimeFailure('Ungültiger privater Medienindex.')
             for info in items:
                 if not isinstance(info, dict):

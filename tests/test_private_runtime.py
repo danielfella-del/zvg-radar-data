@@ -138,6 +138,47 @@ class RuntimeTests(unittest.TestCase):
                          [runtime.UPLOAD_CHUNK_BYTES, runtime.UPLOAD_CHUNK_BYTES, 17])
         self.assertTrue(all(len(chunk) <= runtime.CHUNK_BYTES for chunk in chunks))
 
+    def test_private_idempotent_request_retries_and_keeps_fixed_diagnostics(self):
+        failures = [urllib.error.HTTPError('https://invalid.example/redacted', 503,
+                                           'unavailable', {}, io.BytesIO())
+                    for _ in range(runtime.PRIVATE_RETRY_ATTEMPTS)]
+
+        class Opener:
+            def open(opener_self, request, timeout):
+                raise failures.pop(0)
+
+        with patch.object(runtime.urllib.request, 'build_opener', return_value=Opener()), \
+                patch.object(runtime.time, 'sleep') as sleep:
+            client = runtime.Client(token='synthetic')
+            with self.assertRaises(runtime.RuntimeFailure) as caught:
+                client.post({'action':'media_info'})
+        self.assertEqual(caught.exception.status, 503)
+        self.assertEqual(caught.exception.operation, 'media_info')
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4, 8])
+
+    def test_private_non_idempotent_request_is_never_retried(self):
+        failure = urllib.error.HTTPError('https://invalid.example/redacted', 503,
+                                         'unavailable', {}, io.BytesIO())
+
+        class Opener:
+            def __init__(opener_self):
+                opener_self.calls = 0
+
+            def open(opener_self, request, timeout):
+                opener_self.calls += 1
+                raise failure
+
+        opener = Opener()
+        with patch.object(runtime.urllib.request, 'build_opener', return_value=opener), \
+                patch.object(runtime.time, 'sleep') as sleep:
+            client = runtime.Client(token='synthetic')
+            with self.assertRaises(runtime.RuntimeFailure) as caught:
+                client.post({'action':'upload_begin'})
+        self.assertEqual(opener.calls, 1)
+        self.assertEqual(caught.exception.status, 503)
+        self.assertEqual(caught.exception.operation, 'upload_begin')
+        sleep.assert_not_called()
+
     def test_snapshot_compare_and_swap_does_not_overwrite(self):
         self.client.upload(self.source(b'old'), 'snapshot', expected_generation='')
         with self.assertRaises(runtime.RuntimeFailure):

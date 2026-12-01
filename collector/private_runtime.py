@@ -17,6 +17,7 @@ ENDPOINT = 'https://zvgpro.de/api/runtime-storage.php'
 MEDIA_ENDPOINT = 'https://zvgpro.de/api/media.php'
 CHUNK_BYTES = 65536
 UPLOAD_CHUNK_BYTES = 49152
+PRIVATE_RETRY_ATTEMPTS = 5
 MAX_SNAPSHOT = 256 * 1024 * 1024
 MAX_MEDIA = 180 * 1024 * 1024
 HASH = re.compile(r'[0-9a-f]{64}')
@@ -107,7 +108,10 @@ class Client:
             body = json.dumps(dict(protocol=PROTOCOL, **payload), separators=(',', ':'), allow_nan=False).encode()
             if len(body) > 96 * 1024:
                 raise RuntimeFailure('Privates Transportlimit überschritten.')
-            for attempt in range(3):
+            action = payload['action']
+            non_idempotent = action in ('upload_begin', 'upload_commit', 'activate')
+            last_status = None
+            for attempt in range(PRIVATE_RETRY_ATTEMPTS):
                 req = urllib.request.Request(ENDPOINT, data=body, method='POST', headers={
                     'X-ZVGPro-Sync-Token': token, 'Content-Type': 'application/json',
                     'Accept': 'application/json', 'User-Agent': 'ZVGPro-Private-Runtime/1',
@@ -123,18 +127,21 @@ class Client:
                     return reply
                 except urllib.error.HTTPError as error:
                     status = error.code
+                    last_status = status
                     error.close()
                     # Never retry ambiguous non-idempotent begin/commit requests.
-                    if status < 500 or payload['action'] in ('upload_begin', 'upload_commit', 'activate'):
+                    if status < 500 or non_idempotent:
                         raise RuntimeFailure(f'Privater Speicher HTTP {status}.', status=status,
-                                             operation=payload['action']) from None
+                                             operation=action) from None
                 except (OSError, ValueError, urllib.error.URLError):
-                    if payload['action'] in ('upload_begin', 'upload_commit', 'activate'):
+                    last_status = None
+                    if non_idempotent:
                         raise RuntimeFailure('Private Operation ohne bestätigte Antwort.',
-                                             operation=payload['action']) from None
-                if attempt < 2:
-                    time.sleep(attempt + 1)
-            raise RuntimeFailure('Privater Speicher nicht erreichbar.')
+                                             operation=action) from None
+                if attempt + 1 < PRIVATE_RETRY_ATTEMPTS:
+                    time.sleep(2 ** attempt)
+            raise RuntimeFailure('Privater Speicher nicht erreichbar.', status=last_status,
+                                 operation=action)
         return post
 
     def health(self, require_active=True):

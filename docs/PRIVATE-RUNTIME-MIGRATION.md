@@ -131,7 +131,11 @@ Fotos und personenbezogene Diagnoseausgaben werden nicht mehr eingecheckt.
   unveränderlichen Git-GET werden begrenzt mit wachsender Pause wiederholt. Jede
   Teilkopie wird vorher entfernt und der erfolgreiche Abruf erneut vollständig
   gegen bestätigte Bytezahl und Git-Blob-SHA geprüft. Dauerhafte `4xx`-Antworten
-  und private Schreiboperationen werden nicht auf diese Weise wiederholt.
+  und nicht idempotente Privatoperationen (`upload_begin`, `upload_commit` und
+  `activate`) werden nicht auf diese Weise wiederholt. Sichere Leseoperationen
+  und der serverseitig wiederholbar geprüfte Upload-Block dürfen begrenzt mit
+  wachsender Pause erneut versucht werden; die Abschlussdiagnose behält dabei
+  feste Operation und letzten HTTP-Status ohne Antwortkörper.
 - Upload-Blöcke bleiben bewusst unterhalb der vom Dienst gemeldeten Obergrenze;
   ihre Base64-JSON-Anfragen liegen damit mit Reserve unter dem Anwendungs- und
   Hosting-Transportlimit. Fehlerbelege nennen nur die feste Operation und den

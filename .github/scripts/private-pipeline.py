@@ -141,6 +141,8 @@ def bootstrap_media(source, client, paths, *, workers=BOOTSTRAP_DOWNLOAD_WORKERS
     paths = list(paths)
     if workers < 1 or progress_every < 1:
         raise ValueError('Ungültige Bootstrap-Arbeitsgrenze.')
+    diagnostic_stage('media_upload')
+    inventory = client.media_inventory()
     mapping, trusted, count, byte_count = {}, {}, 0, 0
     pending, scheduled = {}, set()
     iterator = iter(paths)
@@ -164,7 +166,7 @@ def bootstrap_media(source, client, paths, *, workers=BOOTSTRAP_DOWNLOAD_WORKERS
                 diagnostic_stage('media_download')
                 future.result()
                 diagnostic_stage('media_upload')
-                receipt = client.ensure_media(path, key=path)
+                receipt = client.ensure_media(path, key=path, known=inventory.get(path))
                 mapping[path] = media_url(path, receipt['sha256'])
                 trusted[path] = {receipt['sha256']}
                 count += 1

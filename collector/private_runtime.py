@@ -17,7 +17,8 @@ ENDPOINT = 'https://zvgpro.de/api/runtime-storage.php'
 MEDIA_ENDPOINT = 'https://zvgpro.de/api/media.php'
 CHUNK_BYTES = 65536
 UPLOAD_CHUNK_BYTES = 49152
-PRIVATE_RETRY_ATTEMPTS = 5
+PRIVATE_RETRY_ATTEMPTS = 8
+PRIVATE_RETRY_MAX_DELAY = 30
 MAX_SNAPSHOT = 256 * 1024 * 1024
 MAX_MEDIA = 180 * 1024 * 1024
 HASH = re.compile(r'[0-9a-f]{64}')
@@ -139,7 +140,7 @@ class Client:
                         raise RuntimeFailure('Private Operation ohne bestätigte Antwort.',
                                              operation=action) from None
                 if attempt + 1 < PRIVATE_RETRY_ATTEMPTS:
-                    time.sleep(2 ** attempt)
+                    time.sleep(min(2 ** attempt, PRIVATE_RETRY_MAX_DELAY))
             raise RuntimeFailure('Privater Speicher nicht erreichbar.', status=last_status,
                                  operation=action)
         return post

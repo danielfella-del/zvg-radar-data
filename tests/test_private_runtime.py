@@ -154,7 +154,37 @@ class RuntimeTests(unittest.TestCase):
                 client.post({'action':'media_info'})
         self.assertEqual(caught.exception.status, 503)
         self.assertEqual(caught.exception.operation, 'media_info')
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4, 8])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list],
+                         [1, 2, 4, 8, 16, 30, 30])
+
+    def test_private_idempotent_request_recovers_after_five_transport_failures(self):
+        class Reply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def read(self, limit):
+                return b'{"ok":true}'
+
+        class Opener:
+            def __init__(opener_self):
+                opener_self.calls = 0
+
+            def open(opener_self, request, timeout):
+                opener_self.calls += 1
+                if opener_self.calls <= 5:
+                    raise urllib.error.URLError('synthetic unavailable')
+                return Reply()
+
+        opener = Opener()
+        with patch.object(runtime.urllib.request, 'build_opener', return_value=opener), \
+                patch.object(runtime.time, 'sleep') as sleep:
+            client = runtime.Client(token='synthetic')
+            self.assertTrue(client.post({'action':'health'})['ok'])
+        self.assertEqual(opener.calls, 6)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4, 8, 16])
 
     def test_private_non_idempotent_request_is_never_retried(self):
         failure = urllib.error.HTTPError('https://invalid.example/redacted', 503,

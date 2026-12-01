@@ -194,6 +194,60 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(opener.calls, 6)
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4, 8, 16])
 
+    def test_snapshot_info_retries_transient_storage_lock(self):
+        class Reply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def read(self, limit):
+                return b'{"ok":true,"exists":false}'
+
+        class Opener:
+            def __init__(opener_self):
+                opener_self.calls = 0
+
+            def open(opener_self, request, timeout):
+                opener_self.calls += 1
+                if opener_self.calls == 1:
+                    raise urllib.error.HTTPError('https://invalid.example/redacted', 409,
+                                                 'locked', {}, io.BytesIO())
+                return Reply()
+
+        opener = Opener()
+        with patch.object(runtime.urllib.request, 'build_opener', return_value=opener), \
+                patch.object(runtime.time, 'sleep') as sleep:
+            client = runtime.Client(token='synthetic')
+            self.assertTrue(client.post({'action':'snapshot_info'})['ok'])
+        self.assertEqual(opener.calls, 2)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1])
+
+    def test_snapshot_generation_conflict_is_never_retried(self):
+        failure = urllib.error.HTTPError('https://invalid.example/redacted', 409,
+                                         'changed', {}, io.BytesIO())
+
+        class Opener:
+            def __init__(opener_self):
+                opener_self.calls = 0
+
+            def open(opener_self, request, timeout):
+                opener_self.calls += 1
+                raise failure
+
+        opener = Opener()
+        with patch.object(runtime.urllib.request, 'build_opener', return_value=opener), \
+                patch.object(runtime.time, 'sleep') as sleep:
+            client = runtime.Client(token='synthetic')
+            with self.assertRaises(runtime.RuntimeFailure) as caught:
+                client.post({'action':'snapshot_chunk', 'generation':'0' * 32,
+                             'offset':0})
+        self.assertEqual(opener.calls, 1)
+        self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(caught.exception.operation, 'snapshot_chunk')
+        sleep.assert_not_called()
+
     def test_private_non_idempotent_request_is_never_retried(self):
         failure = urllib.error.HTTPError('https://invalid.example/redacted', 503,
                                          'unavailable', {}, io.BytesIO())

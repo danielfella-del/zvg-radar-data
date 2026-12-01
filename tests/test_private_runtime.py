@@ -31,6 +31,7 @@ class Store:
         self.generation = ''
         self.uploads = {}
         self.media = {}
+        self.latest = {}
         self.calls = []
         self.active = True
         self.lose_commit = False
@@ -74,6 +75,7 @@ class Store:
                 reply = self.info()
             else:
                 self.media[(item['object_id'], item['filename'], item['sha256'])] = item['raw']
+                self.latest[(item['object_id'], item['filename'])] = (item['sha256'], item['raw'])
                 reply = dict(sha256=item['sha256'], bytes=item['bytes'])
             if self.lose_commit:
                 raise runtime.RuntimeFailure('Private Operation ohne bestätigte Antwort.')
@@ -82,6 +84,12 @@ class Store:
             if request['generation'] != self.generation:
                 raise runtime.RuntimeFailure('Privater Speicher HTTP 409.')
             return self.chunk(self.raw, request['offset'], generation=self.generation)
+        if action == 'media_list':
+            offset, limit = int(request.get('cursor', '0')), request.get('limit', 500)
+            items = [dict(object_id=oid, filename=filename, sha256=sha, bytes=len(raw))
+                     for (oid, filename), (sha, raw) in sorted(self.latest.items())]
+            return dict(items=items[offset:offset+limit],
+                        next_cursor=str(offset+limit) if offset+limit < len(items) else None)
         if action in ('media_info', 'media_chunk'):
             raw = self.media.get((request['object_id'], request['filename'], request['sha256']))
             if raw is None:
@@ -251,6 +259,25 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(receipt['sha256'], runtime.digest(raw))
         self.assertEqual([c['action'] for c in self.store.calls], ['media_info'])
 
+    def test_media_inventory_is_paginated_and_validated(self):
+        for index in range(runtime.MEDIA_LIST_LIMIT + 1):
+            raw = ('synthetic-' + str(index)).encode()
+            self.store.latest[(f'test-{index}', 'report.pdf')] = (runtime.digest(raw), raw)
+        inventory = self.client.media_inventory()
+        self.assertEqual(len(inventory), runtime.MEDIA_LIST_LIMIT + 1)
+        self.assertEqual([c['cursor'] for c in self.store.calls if c['action'] == 'media_list'],
+                         ['0', str(runtime.MEDIA_LIST_LIMIT)])
+        self.assertFalse(any(c['action'] == 'media_info' for c in self.store.calls))
+
+    def test_media_inventory_rejects_duplicate_or_stalled_pages(self):
+        item = dict(object_id='test-1', filename='report.pdf', sha256='a' * 64, bytes=10)
+        replies = iter((dict(items=[item], next_cursor='1'),
+                        dict(items=[item], next_cursor=None)))
+        with self.assertRaises(runtime.RuntimeFailure):
+            runtime.Client(post=lambda request: next(replies)).media_inventory()
+        with self.assertRaises(runtime.RuntimeFailure):
+            runtime.Client(post=lambda request: dict(items=[], next_cursor=request['cursor'])).media_inventory()
+
     def test_bootstrap_prefetch_is_bounded_reports_progress_and_cleans_files(self):
         paths = [f'media/test-{i}/report.pdf' for i in range(6)]
         barrier = threading.Barrier(2)
@@ -271,9 +298,12 @@ class RuntimeTests(unittest.TestCase):
                 Path(target).write_bytes(('%PDF-synthetic-' + path).encode())
 
         class SerialClient:
-            def ensure_media(client_self, path, key):
+            def media_inventory(client_self):
+                return {}
+
+            def ensure_media(client_self, path, key, known=None):
                 self.assertEqual(threading.get_ident(), main_thread)
-                return client.ensure_media(path, key=key)
+                return client.ensure_media(path, key=key, known=known)
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -298,12 +328,35 @@ class RuntimeTests(unittest.TestCase):
                 Path(target).write_bytes(b'%PDF-synthetic')
 
         class FailingClient:
-            def ensure_media(client_self, path, key):
+            def media_inventory(client_self):
+                return {}
+
+            def ensure_media(client_self, path, key, known=None):
                 raise runtime.RuntimeFailure('Synthetic store failure.')
 
         with self.assertRaises(runtime.RuntimeFailure):
             pipeline.bootstrap_media(Source(), FailingClient(), paths, workers=2)
         self.assertTrue(all(not Path(path).exists() for path in paths))
+
+    def test_bootstrap_inventory_skips_per_item_checks_for_exact_media(self):
+        paths = [f'media/test-{index}/report.pdf' for index in range(3)]
+        raw = {path: ('%PDF-synthetic-' + path).encode() for path in paths}
+        for path, body in raw.items():
+            oid, filename = runtime.media_key(path)
+            self.store.latest[(oid, filename)] = (runtime.digest(body), body)
+
+        class Source:
+            def download(source_self, path, target):
+                Path(target).parent.mkdir(parents=True, exist_ok=True)
+                Path(target).write_bytes(raw[path])
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            mapping, trusted, count, byte_count = pipeline.bootstrap_media(
+                Source(), self.client, paths, workers=1)
+        self.assertEqual(count, len(paths))
+        self.assertEqual(byte_count, sum(map(len, raw.values())))
+        self.assertEqual(set(mapping), set(paths))
+        self.assertEqual([c['action'] for c in self.store.calls], ['media_list'])
 
     def test_bootstrap_source_retries_transient_get_and_revalidates_blob(self):
         path, target = 'media/test-1/report.pdf', Path('download.pdf')

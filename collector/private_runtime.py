@@ -19,6 +19,8 @@ CHUNK_BYTES = 65536
 UPLOAD_CHUNK_BYTES = 49152
 PRIVATE_RETRY_ATTEMPTS = 8
 PRIVATE_RETRY_MAX_DELAY = 30
+MEDIA_LIST_LIMIT = 500
+MEDIA_LIST_MAX_PAGES = 1000
 MAX_SNAPSHOT = 256 * 1024 * 1024
 MAX_MEDIA = 180 * 1024 * 1024
 HASH = re.compile(r'[0-9a-f]{64}')
@@ -204,6 +206,38 @@ class Client:
         finally:
             temporary.unlink(missing_ok=True)
 
+    def media_inventory(self):
+        """Return the bounded, validated latest private-media inventory."""
+        inventory, cursor = {}, '0'
+        for _ in range(MEDIA_LIST_MAX_PAGES):
+            reply = self.post({'action': 'media_list', 'cursor': cursor,
+                               'limit': MEDIA_LIST_LIMIT})
+            items = reply.get('items')
+            if not isinstance(items, list) or len(items) > MEDIA_LIST_LIMIT:
+                raise RuntimeFailure('Ungültiger privater Medienindex.')
+            for info in items:
+                if not isinstance(info, dict):
+                    raise RuntimeFailure('Ungültiger privater Medienindex.')
+                oid, filename = info.get('object_id'), info.get('filename')
+                if not isinstance(oid, str) or not isinstance(filename, str):
+                    raise RuntimeFailure('Ungültiger privater Medienindex.')
+                key = 'media/' + oid + '/' + filename
+                media_key(key)
+                sha, size = info.get('sha256'), info.get('bytes')
+                if (not isinstance(sha, str) or not HASH.fullmatch(sha)
+                        or type(size) is not int or not 0 < size <= MAX_MEDIA
+                        or key in inventory):
+                    raise RuntimeFailure('Ungültiger privater Medienindex.')
+                inventory[key] = {'sha256': sha, 'bytes': size}
+            next_cursor = reply.get('next_cursor')
+            if next_cursor is None:
+                return inventory
+            if (not isinstance(next_cursor, str) or not next_cursor.isdigit()
+                    or int(next_cursor) <= int(cursor)):
+                raise RuntimeFailure('Ungültiger privater Medienindex.')
+            cursor = next_cursor
+        raise RuntimeFailure('Privater Medienindex überschreitet das Seitenlimit.')
+
     def upload(self, path, kind, expected_generation=None, key=None):
         path = Path(path)
         sha, size = file_digest(path), path.stat().st_size
@@ -245,10 +279,13 @@ class Client:
             raise RuntimeFailure('Privater Upload nicht vollständig bestätigt.')
         return final
 
-    def ensure_media(self, path, key):
+    def ensure_media(self, path, key, known=None):
         """Safe retry of a staged migration: skip only a verified exact object."""
         oid, filename = media_key(key)
         sha, size = file_digest(path), Path(path).stat().st_size
+        if (isinstance(known, dict) and known.get('sha256') == sha
+                and known.get('bytes') == size):
+            return {'sha256': sha, 'bytes': size}
         try:
             info = self.post(dict(action='media_info', object_id=oid, filename=filename, sha256=sha))
         except RuntimeFailure as error:

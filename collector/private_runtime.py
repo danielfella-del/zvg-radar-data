@@ -19,6 +19,10 @@ CHUNK_BYTES = 65536
 UPLOAD_CHUNK_BYTES = 49152
 PRIVATE_RETRY_ATTEMPTS = 8
 PRIVATE_RETRY_MAX_DELAY = 30
+PRIVATE_LOCK_RETRY_ACTIONS = frozenset((
+    'health', 'publication_policy', 'snapshot_info',
+    'media_info', 'media_list', 'media_chunk',
+))
 MEDIA_LIST_LIMIT = 100
 MEDIA_LIST_MIN_LIMIT = 25
 MEDIA_LIST_MAX_PAGES = 1000
@@ -133,8 +137,13 @@ class Client:
                     status = error.code
                     last_status = status
                     error.close()
+                    # The server reports transient storage-lock contention as
+                    # HTTP 409. Retry it only for reads whose protocol has no
+                    # semantic 409; generation and upload conflicts still fail.
+                    retryable_lock = (status == 409
+                                      and action in PRIVATE_LOCK_RETRY_ACTIONS)
                     # Never retry ambiguous non-idempotent begin/commit requests.
-                    if status < 500 or non_idempotent:
+                    if (status < 500 and not retryable_lock) or non_idempotent:
                         raise RuntimeFailure(f'Privater Speicher HTTP {status}.', status=status,
                                              operation=action) from None
                 except (OSError, ValueError, urllib.error.URLError):

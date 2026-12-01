@@ -278,6 +278,35 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(runtime.RuntimeFailure):
             runtime.Client(post=lambda request: dict(items=[], next_cursor=request['cursor'])).media_inventory()
 
+    def test_media_inventory_reduces_page_after_exhausted_transport(self):
+        item = dict(object_id='test-1', filename='report.pdf', sha256='a' * 64, bytes=10)
+        calls = []
+
+        def post(request):
+            calls.append(dict(request))
+            if request['limit'] == runtime.MEDIA_LIST_LIMIT:
+                raise runtime.RuntimeFailure('Synthetic transport exhaustion.',
+                                             operation='media_list')
+            return dict(items=[item], next_cursor=None)
+
+        inventory = runtime.Client(post=post).media_inventory()
+        self.assertEqual(inventory, {'media/test-1/report.pdf':
+                                     {'sha256': 'a' * 64, 'bytes': 10}})
+        self.assertEqual([call['limit'] for call in calls],
+                         [runtime.MEDIA_LIST_LIMIT, runtime.MEDIA_LIST_MIN_LIMIT])
+
+    def test_media_inventory_does_not_mask_permanent_http_error(self):
+        calls = []
+
+        def post(request):
+            calls.append(dict(request))
+            raise runtime.RuntimeFailure('Synthetic permanent failure.', status=400,
+                                         operation='media_list')
+
+        with self.assertRaises(runtime.RuntimeFailure):
+            runtime.Client(post=post).media_inventory()
+        self.assertEqual(len(calls), 1)
+
     def test_bootstrap_prefetch_is_bounded_reports_progress_and_cleans_files(self):
         paths = [f'media/test-{i}/report.pdf' for i in range(6)]
         barrier = threading.Barrier(2)

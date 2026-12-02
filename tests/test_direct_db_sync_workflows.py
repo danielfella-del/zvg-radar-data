@@ -1,9 +1,10 @@
 """Private producer/DB workflow graph checks; no external requests.
 
-Run separately with PyYAML installed. Runtime behavior is covered by the regular
+Run separately with PyYAML and Node.js installed. Runtime behavior is covered by the regular
 stdlib-only private-runtime test suite in scripts/test-offline.sh.
 """
 from pathlib import Path
+import json
 import subprocess
 import unittest
 import yaml
@@ -19,6 +20,33 @@ def workflow(name):
 
 
 class WorkflowGraphTests(unittest.TestCase):
+    def test_manual_recovery_can_skip_alerts_without_changing_schedule(self):
+        wf = workflow('update-zvg.yml')
+        flag = wf['on']['workflow_dispatch']['inputs']['skip_alerts']
+        self.assertEqual(flag['type'], 'boolean')
+        self.assertEqual(flag['default'], 'false')
+        self.assertEqual(flag['required'], 'false')
+        steps = wf['jobs']['update']['steps']
+        alert = next(s for s in steps if 'alerts-run.php' in s.get('run', ''))
+        expression = alert['if'].strip().removeprefix('${{').removesuffix('}}').strip()
+        # This boolean/event expression has the same operators in JS and Actions.
+        # Evaluate the actual workflow expression for both event types and flags.
+        for event, flag, expected in (
+            ('workflow_dispatch', True, False),
+            ('workflow_dispatch', False, True),
+            ('workflow_dispatch', None, True),
+            ('schedule', None, True),
+            ('schedule', True, True),
+        ):
+            context = json.dumps({'github': {'event_name': event},
+                                  'inputs': {} if flag is None else {'skip_alerts': flag}})
+            code = 'const {github, inputs} = ' + context + '; process.stdout.write(JSON.stringify(Boolean(' + expression + ')));'
+            result = subprocess.run(['node', '-e', code], text=True, capture_output=True, check=True)
+            self.assertEqual(json.loads(result.stdout), expected, (event, flag))
+        publish = next(s for s in steps if s.get('id') == 'published_snapshot')
+        self.assertNotIn('skip_alerts', json.dumps(publish))
+        self.assertNotIn('skip_alerts', json.dumps(wf['jobs']['sync']))
+
     def test_direct_calls_require_producer_success_and_explicit_secret(self):
         gate = workflow('sync-zvgpro-db.yml')['jobs']['sync']['if']
         for name, producer in PRODUCERS.items():

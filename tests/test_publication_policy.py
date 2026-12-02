@@ -134,6 +134,17 @@ class PublicationPolicyTests(unittest.TestCase):
         self.assertFalse(extract_report_photos.active_record(record(BLOCKED), 100000))
         self.assertEqual(extract_report_photos.pending_reports([record(BLOCKED)], 100000, {BLOCKED}, datetime.now(timezone.utc)), [])
 
+    def test_private_runtime_media_signatures_are_checked_before_reference(self):
+        allowed = [b'%PDF-1.7', b'\xff\xd8\xffjpeg', b'\x89PNG\r\n\x1a\n',
+                   b'GIF87aimage', b'GIF89aimage', b'RIFF1234WEBPdata']
+        for index, raw in enumerate(allowed):
+            path = self.root / f'allowed-{index}.bin'
+            path.write_bytes(raw)
+            self.assertTrue(cache_media.supported_media_file(path), raw)
+        unsupported = self.root / 'unsupported.bin'
+        unsupported.write_bytes(b'<!doctype html>')
+        self.assertFalse(cache_media.supported_media_file(unsupported))
+
     def test_history_never_reintroduces_removed_record_in_sample(self):
         before, current = self.root / "before.json", self.root / "current.json"
         before.write_text(json.dumps({"results": [record(BLOCKED), record(ALLOWED)]}))

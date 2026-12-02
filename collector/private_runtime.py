@@ -288,14 +288,23 @@ class Client:
                 offset += len(chunk)
         try:
             final = self.post(dict(action='upload_commit', upload_id=upload_id))
-        except RuntimeFailure:
+        except RuntimeFailure as commit_error:
             # Lost response: verify receipt read-only; never re-begin the write.
             if kind == 'snapshot':
                 final = self.post({'action': 'snapshot_info'})
                 if final.get('generation') == expected_generation:
                     raise RuntimeFailure('Privater Snapshot-Abschluss nicht bestätigt.') from None
             else:
-                final = self.post(dict(action='media_info', object_id=payload['object_id'], filename=payload['filename'], sha256=sha))
+                try:
+                    final = self.post(dict(action='media_info', object_id=payload['object_id'],
+                                           filename=payload['filename'], sha256=sha))
+                except RuntimeFailure as receipt_error:
+                    # A missing receipt proves that the media commit did not
+                    # complete. Preserve the primary commit status instead of
+                    # masking it with the expected read-only 404.
+                    if receipt_error.status == 404:
+                        raise commit_error from None
+                    raise
         if final.get('sha256') != sha or final.get('bytes') != size:
             raise RuntimeFailure('Privater Upload nicht vollständig bestätigt.')
         return final

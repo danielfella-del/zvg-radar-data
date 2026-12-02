@@ -436,7 +436,18 @@ def main(argv=None):
     health = client.health(require_active=action not in ('health', 'bootstrap', 'activate'))
     diagnostic_stage('health', verified=True)
     if action == 'health':
-        print(json.dumps({'protocol': 'private-runtime-v1', 'storage_ready': True, 'active': health['active']}))
+        snapshot = health.get('snapshot')
+        if not isinstance(snapshot, dict) or type(snapshot.get('exists')) is not bool:
+            raise RuntimeFailure('Private Snapshotmetadaten nicht bestätigt.')
+        summary = {'protocol': 'private-runtime-v1', 'storage_ready': True,
+                   'active': health['active'], 'snapshot_exists': snapshot['exists']}
+        if snapshot['exists']:
+            generation, sha256 = snapshot_identity(str(snapshot.get('generation', '')),
+                                                   str(snapshot.get('sha256', '')))
+            if type(snapshot.get('bytes')) is not int or snapshot['bytes'] < 1:
+                raise RuntimeFailure('Private Snapshotmetadaten nicht bestätigt.')
+            summary.update(generation=generation, sha256=sha256, bytes=snapshot['bytes'])
+        print(json.dumps(summary))
         return
     diagnostic_stage('workspace')
     parent = Path(os.environ.get('PRIVATE_RUNTIME_ROOT', tempfile.gettempdir() + '/zvg-private-runtime')).resolve()

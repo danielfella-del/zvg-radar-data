@@ -46,7 +46,8 @@ class Store:
         self.calls.append(dict(request))
         action = request.pop('action')
         if action == 'health':
-            return dict(ok=True, protocol=runtime.PROTOCOL, storage_ready=True, active=self.active)
+            return dict(ok=True, protocol=runtime.PROTOCOL, storage_ready=True,
+                        active=self.active, snapshot=self.info())
         if action == 'publication_policy':
             hashes = sorted(self.withdrawn)
             return dict(withdrawn_id_hashes=hashes, policy_sha256=runtime.digest(json.dumps(hashes, separators=(',', ':')).encode()))
@@ -271,6 +272,33 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(caught.exception.operation, 'upload_begin')
         sleep.assert_not_called()
 
+    def test_commit_operations_have_extended_response_window(self):
+        timeouts = []
+
+        class Reply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def read(self, limit):
+                return b'{"ok":true}'
+
+        class Opener:
+            def open(opener_self, request, timeout):
+                timeouts.append(timeout)
+                return Reply()
+
+        with patch.object(runtime.urllib.request, 'build_opener', return_value=Opener()):
+            client = runtime.Client(token='synthetic')
+            client.post({'action': 'health'})
+            client.post({'action': 'upload_commit'})
+            client.post({'action': 'activate'})
+        self.assertEqual(timeouts, [runtime.PRIVATE_REQUEST_TIMEOUT,
+                                    runtime.PRIVATE_COMMIT_TIMEOUT,
+                                    runtime.PRIVATE_COMMIT_TIMEOUT])
+
     def test_snapshot_compare_and_swap_does_not_overwrite(self):
         self.client.upload(self.source(b'old'), 'snapshot', expected_generation='')
         with self.assertRaises(runtime.RuntimeFailure):
@@ -298,6 +326,35 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(caught.exception.status, 400)
         self.assertEqual(caught.exception.operation, 'upload_commit')
         self.assertEqual(self.store.calls[-1]['action'], 'media_info')
+
+    def test_unavailable_snapshot_probe_preserves_commit_failure(self):
+        def post(request):
+            if request['action'] == 'upload_commit':
+                raise runtime.RuntimeFailure('Synthetic commit timeout.',
+                                             operation='upload_commit')
+            if request['action'] == 'snapshot_info':
+                raise runtime.RuntimeFailure('Synthetic storage lock.', status=409,
+                                             operation='snapshot_info')
+            return self.store.post(request)
+
+        client = runtime.Client(post=post)
+        with self.assertRaises(runtime.RuntimeFailure) as caught:
+            client.upload(self.source(b'synthetic'), 'snapshot', expected_generation='')
+        self.assertIsNone(caught.exception.status)
+        self.assertEqual(caught.exception.operation, 'upload_commit')
+
+    def test_health_reports_verified_snapshot_identity(self):
+        self.client.upload(self.source(b'synthetic'), 'snapshot', expected_generation='')
+        output = io.StringIO()
+        with patch.object(pipeline, 'Client', return_value=self.client), \
+                contextlib.redirect_stdout(output):
+            pipeline.main(['health'])
+        report = json.loads(output.getvalue())
+        self.assertTrue(report['active'])
+        self.assertTrue(report['snapshot_exists'])
+        self.assertEqual(report['generation'], self.store.generation)
+        self.assertEqual(report['sha256'], runtime.digest(b'synthetic'))
+        self.assertEqual(report['bytes'], len(b'synthetic'))
 
     def test_media_roundtrip_pinned_hash(self):
         raw = b'%PDF-synthetic\n' + b'x' * 140000

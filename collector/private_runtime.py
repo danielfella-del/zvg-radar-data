@@ -19,6 +19,8 @@ CHUNK_BYTES = 65536
 UPLOAD_CHUNK_BYTES = 49152
 PRIVATE_RETRY_ATTEMPTS = 8
 PRIVATE_RETRY_MAX_DELAY = 30
+PRIVATE_REQUEST_TIMEOUT = 90
+PRIVATE_COMMIT_TIMEOUT = 300
 PRIVATE_LOCK_RETRY_ACTIONS = frozenset((
     'health', 'publication_policy', 'snapshot_info',
     'media_info', 'media_list', 'media_chunk',
@@ -125,7 +127,8 @@ class Client:
                     'Accept': 'application/json', 'User-Agent': 'ZVGPro-Private-Runtime/1',
                 })
                 try:
-                    with opener.open(req, timeout=90) as response:
+                    timeout = PRIVATE_COMMIT_TIMEOUT if action in ('upload_commit', 'activate') else PRIVATE_REQUEST_TIMEOUT
+                    with opener.open(req, timeout=timeout) as response:
                         raw = response.read(512 * 1024 + 1)
                     if len(raw) > 512 * 1024:
                         raise RuntimeFailure('Private Serverantwort überschreitet das Limit.')
@@ -291,7 +294,12 @@ class Client:
         except RuntimeFailure as commit_error:
             # Lost response: verify receipt read-only; never re-begin the write.
             if kind == 'snapshot':
-                final = self.post({'action': 'snapshot_info'})
+                try:
+                    final = self.post({'action': 'snapshot_info'})
+                except RuntimeFailure:
+                    # Preserve the non-repeatable commit result when the
+                    # read-only state probe is itself unavailable or locked.
+                    raise commit_error from None
                 if final.get('generation') == expected_generation:
                     raise RuntimeFailure('Privater Snapshot-Abschluss nicht bestätigt.') from None
             else:

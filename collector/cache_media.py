@@ -25,6 +25,22 @@ PORTAL_REFERER = BASE + "index.php?button=Suchen"
 SEARCH_URL = BASE + "index.php?button=Suchen&all=1"
 ALLOWED_TYPES = {"gutachten", "bekanntmachung", "expose", "foto", "hinweis", "dokument"}
 
+
+def supported_media_file(path: Path) -> bool:
+    """Match the private runtime's allowlist before a file is referenced."""
+    try:
+        with path.open("rb") as stream:
+            head = stream.read(16)
+    except OSError:
+        return False
+    return (
+        head.startswith(b"%PDF-")
+        or head.startswith(b"\xff\xd8\xff")
+        or head.startswith(b"\x89PNG\r\n\x1a\n")
+        or head.startswith((b"GIF87a", b"GIF89a"))
+        or (head.startswith(b"RIFF") and head[8:12] == b"WEBP")
+    )
+
 def safe_part(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", str(s or ""))[:100].strip("._") or "file"
 
@@ -373,6 +389,9 @@ def main():
                 if size<=0:
                     target.unlink(missing_ok=True)
                     raise RuntimeError("Leere Datei")
+                if not supported_media_file(target):
+                    target.unlink(missing_ok=True)
+                    raise RuntimeError("Nicht unterstütztes Dateiformat")
                 used+=size
                 downloaded+=1
                 cached_total+=1

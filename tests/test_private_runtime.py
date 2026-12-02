@@ -284,6 +284,21 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(sum(c['action']=='upload_begin' for c in self.store.calls), 1)
         self.assertEqual(self.store.calls[-1]['action'], 'snapshot_info')
 
+    def test_missing_media_receipt_preserves_commit_failure(self):
+        def post(request):
+            if request['action'] == 'upload_commit':
+                raise runtime.RuntimeFailure('Synthetic commit rejection.', status=400,
+                                             operation='upload_commit')
+            return self.store.post(request)
+
+        client = runtime.Client(post=post)
+        raw = b'%PDF-synthetic'
+        with self.assertRaises(runtime.RuntimeFailure) as caught:
+            client.upload(self.source(raw), 'media', key='media/test-1/report.pdf')
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(caught.exception.operation, 'upload_commit')
+        self.assertEqual(self.store.calls[-1]['action'], 'media_info')
+
     def test_media_roundtrip_pinned_hash(self):
         raw = b'%PDF-synthetic\n' + b'x' * 140000
         receipt = self.client.upload(self.source(raw), 'media', key='media/test-1/report.pdf')

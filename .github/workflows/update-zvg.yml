@@ -2,6 +2,12 @@ name: ZVG Daten stündlich aktualisieren
 
 on:
   workflow_dispatch:
+    inputs:
+      skip_alerts:
+        description: Skip email alerts for this manual technical recovery run.
+        required: false
+        default: false
+        type: boolean
   schedule:
     - cron: '17 * * * *'
 
@@ -59,6 +65,7 @@ jobs:
         run: python .github/scripts/private-pipeline.py update
 
       - name: ZVGPro E-Mail-Alerts anstoßen
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_alerts }}
         continue-on-error: true
         env:
           ZVGPRO_ALERT_CRON_TOKEN: ${{ secrets.ZVGPRO_ALERT_CRON_TOKEN }}

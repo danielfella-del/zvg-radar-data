@@ -12,6 +12,7 @@ fi
 for zvg_test in \
   tests/test_publication_policy.py \
   tests/test_parser.py \
+  tests/test_market_value_total.py \
   tests/test_detail_parser.py \
   tests/test_detail_queue.py \
   tests/test_document_backfill.py \

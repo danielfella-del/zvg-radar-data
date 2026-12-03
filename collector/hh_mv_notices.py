@@ -139,22 +139,36 @@ def notice_chunks(state, text):
         yield case, chunk, court
 
 
-def market_values(chunk):
+def _market_amount(state):
+    currency = r"(?:Euro|EUR|€)"
+    standard = r"(\d[\d. ]*(?:,\d{2}|,\s*[–—-])?)\s*" + currency
+    if state != "hh":
+        return standard
+    # Hamburg notices also print a dash for zero cents with no currency suffix.
+    # Require the explicit decimal dash; bare numbers are not amounts.
+    return (r"(?=(\d[\d. ]*(?:,\d{2}|,\s*[–—-])?))"
+            r"\d[\d. ]*(?:(?:,\d{2}|,\s*[–—-])?\s*" + currency
+            + r"|,\s*[–—-](?=\s|$|[.;]))")
+
+
+def market_values(chunk, *, state=None):
     values = []
     # Restrict values to the labelled field, never purchase prices or security.
     for field in re.finditer(r"\bVerkehrswerte?\s*(?:gemäß[^:]{0,100})?\s*:\s*", chunk, re.I):
         tail = chunk[field.end():]
-        tail = re.split(r"\b(?:Der|Die|Das|Hinweis|Auf|Weitere|weitere|Aufforderung|Lfd|Gesamtverkehrswert|Verkehrswert)\b", tail, maxsplit=1)[0]
-        tail = re.sub(r",\s*[–—-]\s*(?=Euro|EUR|€)", ",00 ", tail)
-        for match in re.finditer(r"(\d[\d. ]*(?:,\d{2})?)\s*(?:Euro|EUR|€)", tail):
-            value = parse_eur(match[1])
+        boundary = r"Der|Die|Das|Hinweis|Auf|Weitere|weitere|Aufforderung|Lfd|Gesamtverkehrswert|Verkehrswert"
+        if state == "hh":
+            boundary += r"|Sicherheitsleistung|Bietsicherheit|Sicherheit"
+        tail = re.split(r"\b(?:" + boundary + r")\b", tail, maxsplit=1)[0]
+        for match in re.finditer(_market_amount(state), tail):
+            value = parse_eur(re.sub(r",\s*[–—-]", ",00", match[1]))
             if value is not None:
                 values.append(value)
     return values
 
 
-def market_value(chunk, values):
-    amount = r"(\d[\d. ]*(?:,\d{2}|,\s*[–—-])?)\s*(?:Euro|EUR|€)"
+def market_value(chunk, values, *, state=None):
+    amount = _market_amount(state)
     total = re.search(r"\bGesamtverkehrswert[^:]{0,80}:\s*" + amount, chunk, re.I)
     if total:
         return parse_eur(re.sub(r",\s*[–—-]", ",00", total[1]))
@@ -203,10 +217,13 @@ def parse_notices(state, url, text, *, today=None):
         body = body[1] if len(body) == 2 else ""
         body = re.split(r"Aufforderung:|Das über den Verkehrswert", body, maxsplit=1)[0]
         postcode, city = property_location(state, body)
-        values = market_values(chunk)
+        values = market_values(chunk, state=state)
         key = "|".join((state, court, case, iso))
         lat, lng = STATE_CENTERS[state]
         prop_type = infer_type(body)
+        if state == "hh" and re.search(r"\bSondereigentums-?Art\s*:?\s*Wohnung\b", body, re.I):
+            # The legal lot is the apartment, not the building it is in.
+            prop_type = "Eigentumswohnung"
         records.append({
             "id": f"{state}-official-" + hashlib.sha1(key.encode()).hexdigest()[:16],
             "source_adapter": f"{state}-amtlicher-anzeiger", "source_url": url,
@@ -217,7 +234,7 @@ def parse_notices(state, url, text, *, today=None):
             "cancelled": bool(cancellation),
             "postcode": postcode, "city": city,
             "property_type": prop_type, "property_type_raw": prop_type,
-            "market_value": market_value(chunk, values), "market_values": values,
+            "market_value": market_value(chunk, values, state=state), "market_values": values,
             "description": None if state == "hh" else body[:1200] or None,
             "attachments": [], "has_report": False, "lat": lat, "lng": lng,
             "position_precision": "state_approximation",

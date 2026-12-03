@@ -35,6 +35,43 @@ class NoticeTests(unittest.TestCase):
         self.assertEqual(r['802 K 42/25']['postcode'], '22395')
         self.assertEqual(r['802 K 42/25']['market_value'], 640000)
 
+    def test_hamburg_apartment_in_multi_unit_building_and_value_without_currency_name(self):
+        # Reduced layout from Amtlicher Anzeiger Hamburg 78/2026, printed p. 1319.
+        # Avoid storing the whole original notice or the property address.
+        source = 'https://www.luewu.de/wp-content/uploads/2026/10/AANZ_HH_2026-78.pdf'
+        notices = """902 K 27/25. Im Wege der Zwangsvollstreckung soll am Donnerstag,
+        10. Dezember 2026, 11.00 Uhr, Amtsgericht Hamburg-St. Georg, öffentlich
+        versteigert werden: Sondereigentums-Art Wohnung. Die Etagenwohnung
+        befindet sich im Dachgeschoss eines unterkellerten Mehrfamilienhauses.
+        Verkehrswert: 2. 450. 000,–
+        Das über den Verkehrswert eingeholte Gutachten.
+        Terminsbestimmung:
+        717 K 27/24. Im Wege der Zwangsvollstreckung soll am Freitag,
+        11. Dezember 2026, 10.00 Uhr, Amtsgericht Hamburg-Wandsbek, öffentlich
+        versteigert werden: Das Grundstück ist mit einem Mehrfamilienhaus bebaut.
+        Verkehrswert: 1. 000. 000,– Euro."""
+        records, errors = parse_notices('hh', source, notices, today=date(2026, 12, 3))
+        self.assertEqual(errors, [])
+        self.assertEqual(len(records), 2)
+        target, neighbor = records
+        self.assertEqual(target['id'], 'hh-official-6ec1a2382bc9161b')
+        self.assertEqual(target['property_type'], 'Eigentumswohnung')
+        self.assertEqual(target['market_value'], 2450000)
+        self.assertEqual(target['market_values'], [2450000])
+        self.assertEqual(neighbor['property_type'], 'Mehrfamilienhaus')
+        self.assertEqual(neighbor['market_value'], 1000000)
+
+    def test_hamburg_bare_number_or_security_is_not_a_value(self):
+        text = 'Verkehrswert: 2450000. Sicherheitsleistung: 245.000,– Euro.'
+        values = market_values(text, state='hh')
+        self.assertEqual(values, [])
+        self.assertIsNone(market_value(text, values, state='hh'))
+        text = 'Verkehrswert: 1.000,–. Verkehrswert: 2.000,– Euro.'
+        values = market_values(text, state='hh')
+        self.assertEqual(values, [1000, 2000])
+        self.assertIsNone(market_value(text, values, state='hh'))
+        self.assertEqual(market_values('Verkehrswert: 1.000,–', state='mv'), [])
+
     def test_hamburg_neighboring_court_does_not_leak(self):
         r = fixture('hh-08-notices.txt', 'hh')
         self.assertEqual(r['417 K 10/25']['court'], 'Hamburg-Bergedorf')

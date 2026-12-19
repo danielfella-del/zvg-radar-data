@@ -74,9 +74,12 @@ def report_failure(error):
             source, line = allowed[name], frame.tb_lineno
         frame = frame.tb_next
     print('::error::Private Verarbeitung fehlgeschlagen; kein bestätigter Abschluss.', file=sys.stderr)
+    extra = {}
+    if operation == 'upload_commit' and error.readback in ('missing', 'unavailable', 'unchanged', 'mismatch'):
+        extra['readback'] = error.readback
     print(json.dumps({'private_runtime_failure': True, 'stage': _diagnostic_stage if _diagnostic_stage in DIAGNOSTIC_STAGES else 'unknown',
                       'operation': operation, 'exception': kind, 'source': source,
-                      'line': line, 'http_status': status}), file=sys.stderr)
+                      'line': line, 'http_status': status, **extra}), file=sys.stderr)
 
 
 def load_module(name, path):
@@ -200,9 +203,12 @@ def refresh_policy(client):
 
 
 def publish(client, previous_generation, trusted_refs=None):
+    diagnostic_stage('publication_policy')
     refresh_policy(client)
+    diagnostic_stage('snapshot_validate')
     payload = sanitize_payload(json.loads(DATA.read_bytes()))
     validate(payload)
+    diagnostic_stage('media_upload')
     mapping, uploaded = {}, 0
     for path, hashes in sorted(references(payload).items()):
         local = Path(path)
@@ -222,10 +228,18 @@ def publish(client, previous_generation, trusted_refs=None):
                 raise RuntimeFailure('Referenziertes Medium fehlt; kein Snapshot veröffentlicht.')
             sha = next(iter(known))
         mapping[path] = media_url(path, sha)
+    diagnostic_stage('snapshot_publish')
     payload = rewrite_urls(payload, mapping)
     validate(payload)
     DATA.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
-    receipt = client.upload(DATA, 'snapshot', expected_generation=previous_generation)
+    try:
+        receipt = client.upload(DATA, 'snapshot', expected_generation=previous_generation)
+    except RuntimeFailure as error:
+        if error.operation == 'upload_commit':
+            # Correlate a later export without emitting a success output or upload ID.
+            print(json.dumps({'private_snapshot': 'unconfirmed', 'candidate_sha256': file_digest(DATA)}),
+                  flush=True)
+        raise
     if not re.fullmatch(r'[0-9a-f]{32}', str(receipt.get('generation', ''))):
         raise RuntimeFailure('Private Snapshotgeneration nicht bestätigt.')
     print(json.dumps({'private_snapshot': 'verified', 'generation': receipt['generation'],
@@ -467,13 +481,19 @@ def main(argv=None):
             if action == 'bootstrap':
                 bootstrap(client, health)
                 return
+            diagnostic_stage('snapshot_download')
             raw, info = client.snapshot()
+            diagnostic_stage('snapshot_validate')
             payload = json.loads(raw)
             validate(payload)
             # Active jobs cannot use a snapshot containing a GitHub media fallback.
             if any(None in hashes for hashes in references(payload).values()):
                 raise RuntimeFailure('Öffentliche Medienreferenz im privaten Snapshot.')
             DATA.write_bytes(raw)
+            if action in ('update', 'enrich', 'backfill'):
+                generation, sha = snapshot_identity(info['generation'], info['sha256'])
+                print(json.dumps({'private_snapshot': 'input', 'generation': generation, 'sha256': sha}),
+                      flush=True)
             if action == 'activate':
                 if (info['generation'] != os.environ.get('PRIVATE_RUNTIME_GENERATION')
                         or info['sha256'] != os.environ.get('PRIVATE_RUNTIME_SHA256')):

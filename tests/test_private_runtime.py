@@ -72,8 +72,9 @@ class Store:
             if item['kind'] == 'snapshot':
                 if item['expected_generation'] != self.generation:
                     raise runtime.RuntimeFailure('Privater Speicher HTTP 409.')
-                self.raw, self.generation = item['raw'], request['upload_id']
+                self.raw, self.generation = item['raw'], f'{len(self.uploads) + 100:032x}'
                 reply = self.info()
+                del reply['exists']  # Only snapshot_info returns this field.
             else:
                 self.media[(item['object_id'], item['filename'], item['sha256'])] = item['raw']
                 self.latest[(item['object_id'], item['filename'])] = (item['sha256'], item['raw'])
@@ -312,6 +313,118 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(sum(c['action']=='upload_begin' for c in self.store.calls), 1)
         self.assertEqual(self.store.calls[-1]['action'], 'snapshot_info')
 
+    @patch.object(runtime.time, 'sleep')
+    def test_update_waits_for_exact_snapshot_after_gateway_error(self, sleep):
+        self.store.raw = json.dumps(self.payload()).encode()
+        self.store.generation = 'a' * 32
+        previous = self.store.info()
+        output = Path('github-output').resolve()
+        os.environ['GITHUB_OUTPUT'] = str(output)
+        os.environ['PRIVATE_RUNTIME_ROOT'] = str(Path('runtime').resolve())
+        probes = []
+
+        def post(request):
+            result = self.store.post(request)
+            if request['action'] == 'upload_commit':
+                raise runtime.RuntimeFailure('Gateway', status=502, operation='upload_commit')
+            if request['action'] == 'snapshot_info' and self.store.uploads:
+                self.assertFalse(output.exists())
+                probes.append(request)
+                if len(probes) == 1:
+                    return previous
+            return result
+
+        with patch.object(pipeline, 'Client', return_value=runtime.Client(post=post)), \
+                patch.object(pipeline, 'run_update'), contextlib.redirect_stdout(io.StringIO()):
+            pipeline.main(['update'])
+        self.assertEqual(len(probes), 2)
+        sleep.assert_called_once_with(1)
+        self.assertEqual([c['action'] for c in self.store.calls].count('upload_commit'), 1)
+        self.assertEqual(output.read_text(), 'generation=' + self.store.generation +
+                         '\nsha256=' + runtime.digest(self.store.raw) + '\n')
+
+    @patch.object(runtime.time, 'sleep')
+    def test_media_commit_waits_for_visibility_without_replay(self, sleep):
+        actions = []
+
+        def post(request):
+            actions.append(request['action'])
+            result = self.store.post(request)
+            if request['action'] == 'upload_commit':
+                raise runtime.RuntimeFailure('Gateway', status=502, operation='upload_commit')
+            if request['action'] == 'media_info' and actions.count('media_info') == 1:
+                raise runtime.RuntimeFailure('Missing', status=404)
+            return result
+
+        receipt = runtime.Client(post=post).upload(self.source(b'abc'), 'media',
+                                                   key='media/test-1/report.pdf')
+        self.assertEqual(receipt['sha256'], runtime.digest(b'abc'))
+        self.assertEqual(actions, ['upload_begin', 'upload_chunk', 'upload_commit',
+                                   'media_info', 'media_info'])
+        sleep.assert_called_once_with(1)
+
+    @patch.object(runtime.time, 'sleep')
+    def test_snapshot_rejects_conflict_or_invalid_receipt(self, sleep):
+        for status, change in [(409, {}), (502, {'exists': False}), (502, {'bytes': True}),
+                               (502, {'generation': 'bad'}), (502, {'sha256': '0' * 64})]:
+            with self.subTest(status=status, change=change):
+                store = Store()
+
+                def post(request):
+                    result = store.post(request)
+                    if request['action'] == 'upload_commit':
+                        raise runtime.RuntimeFailure('Failure', status=status, operation='upload_commit')
+                    if request['action'] == 'snapshot_info':
+                        result.update(change)
+                    return result
+
+                with self.assertRaises(runtime.RuntimeFailure) as caught:
+                    runtime.Client(post=post).upload(self.source(b'x'), 'snapshot', expected_generation='')
+                self.assertEqual(caught.exception.status, status)
+                self.assertEqual(caught.exception.operation, 'upload_commit')
+                actions = [c['action'] for c in store.calls]
+                self.assertEqual(actions.count('upload_commit'), 1)
+                if status == 409:
+                    self.assertNotIn('snapshot_info', actions)
+
+    @patch.object(runtime.time, 'sleep')
+    def test_enrich_unchanged_generation_is_not_a_publication(self, sleep):
+        self.store.raw = json.dumps(self.payload()).encode()
+        self.store.generation = 'a' * 32
+        previous = self.store.info()
+        output = Path('github-output').resolve()
+        os.environ['GITHUB_OUTPUT'] = str(output)
+        os.environ['PRIVATE_RUNTIME_ROOT'] = str(Path('runtime').resolve())
+        stdout, stderr = io.StringIO(), io.StringIO()
+        commits = []
+
+        def post(request):
+            if request['action'] == 'upload_commit':
+                commits.append(request)
+                raise runtime.RuntimeFailure('sensitive', operation='upload_commit')
+            return self.store.post(request)
+
+        with patch.object(pipeline, 'Client', return_value=runtime.Client(post=post)), \
+                patch.object(pipeline, 'run_enrich'), contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            with self.assertRaises(runtime.RuntimeFailure) as caught:
+                pipeline.main(['enrich'])
+            pipeline.report_failure(caught.exception)
+        self.assertEqual(self.store.info(), previous)
+        self.assertFalse(output.exists())
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(sleep.call_count, runtime.PRIVATE_RETRY_ATTEMPTS - 1)
+        report = json.loads(stderr.getvalue().splitlines()[-1])
+        self.assertEqual(report['operation'], 'upload_commit')
+        self.assertEqual(report['stage'], 'snapshot_publish')
+        self.assertEqual(report['readback'], 'unchanged')
+        self.assertIsNone(report['http_status'])
+        candidate = next(iter(self.store.uploads.values()))
+        self.assertEqual([json.loads(line) for line in stdout.getvalue().splitlines()], [
+            {'private_snapshot': 'input', 'generation': previous['generation'], 'sha256': previous['sha256']},
+            {'private_snapshot': 'unconfirmed', 'candidate_sha256': candidate['sha256']}])
+        self.assertNotIn('sensitive', stdout.getvalue() + stderr.getvalue())
+
     def test_missing_media_receipt_preserves_commit_failure(self):
         def post(request):
             if request['action'] == 'upload_commit':
@@ -327,7 +440,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(caught.exception.operation, 'upload_commit')
         self.assertEqual(self.store.calls[-1]['action'], 'media_info')
 
-    def test_unavailable_snapshot_probe_preserves_commit_failure(self):
+    @patch.object(runtime.time, 'sleep')
+    def test_unavailable_snapshot_probe_preserves_commit_failure(self, sleep):
         def post(request):
             if request['action'] == 'upload_commit':
                 raise runtime.RuntimeFailure('Synthetic commit timeout.',
@@ -341,6 +455,7 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(runtime.RuntimeFailure) as caught:
             client.upload(self.source(b'synthetic'), 'snapshot', expected_generation='')
         self.assertIsNone(caught.exception.status)
+        self.assertEqual(sleep.call_count, runtime.PRIVATE_RETRY_ATTEMPTS - 1)
         self.assertEqual(caught.exception.operation, 'upload_commit')
 
     def test_health_reports_verified_snapshot_identity(self):

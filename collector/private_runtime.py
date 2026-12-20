@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from functools import partial
 from pathlib import Path
 
 PROTOCOL = 'private-runtime-v1'
@@ -41,6 +43,7 @@ class RuntimeFailure(RuntimeError):
         super().__init__(message)
         self.status = status
         self.operation = operation
+        self.readback = None
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -107,6 +110,8 @@ def media_reference(value):
 class Client:
     def __init__(self, post=None, token=None):
         self.post = post or self._make_post(token or os.environ.get('ZVGPRO_DB_SYNC_TOKEN', ''))
+        # Receipt polling owns the entire read budget, including transport retries.
+        self._probe = post or partial(self.post, attempts=1)
 
     @staticmethod
     def _make_post(token):
@@ -114,14 +119,14 @@ class Client:
             raise RuntimeFailure('Privater Laufzeitzugang fehlt.')
         opener = urllib.request.build_opener(NoRedirect())
 
-        def post(payload):
+        def post(payload, *, attempts=PRIVATE_RETRY_ATTEMPTS):
             body = json.dumps(dict(protocol=PROTOCOL, **payload), separators=(',', ':'), allow_nan=False).encode()
             if len(body) > 96 * 1024:
                 raise RuntimeFailure('Privates Transportlimit überschritten.')
             action = payload['action']
             non_idempotent = action in ('upload_begin', 'upload_commit', 'activate')
             last_status = None
-            for attempt in range(PRIVATE_RETRY_ATTEMPTS):
+            for attempt in range(attempts):
                 req = urllib.request.Request(ENDPOINT, data=body, method='POST', headers={
                     'X-ZVGPro-Sync-Token': token, 'Content-Type': 'application/json',
                     'Accept': 'application/json', 'User-Agent': 'ZVGPro-Private-Runtime/1',
@@ -149,12 +154,12 @@ class Client:
                     if (status < 500 and not retryable_lock) or non_idempotent:
                         raise RuntimeFailure(f'Privater Speicher HTTP {status}.', status=status,
                                              operation=action) from None
-                except (OSError, ValueError, urllib.error.URLError):
+                except (OSError, ValueError, http.client.HTTPException, urllib.error.URLError):
                     last_status = None
                     if non_idempotent:
                         raise RuntimeFailure('Private Operation ohne bestätigte Antwort.',
                                              operation=action) from None
-                if attempt + 1 < PRIVATE_RETRY_ATTEMPTS:
+                if attempt + 1 < attempts:
                     time.sleep(min(2 ** attempt, PRIVATE_RETRY_MAX_DELAY))
             raise RuntimeFailure('Privater Speicher nicht erreichbar.', status=last_status,
                                  operation=action)
@@ -289,33 +294,57 @@ class Client:
                 if reply.get('received_bytes') != offset + len(chunk):
                     raise RuntimeFailure('Private Uploadposition nicht bestätigt.')
                 offset += len(chunk)
+        failure = RuntimeFailure('Privater Upload nicht vollständig bestätigt.', operation='upload_commit')
         try:
             final = self.post(dict(action='upload_commit', upload_id=upload_id))
         except RuntimeFailure as commit_error:
-            # Lost response: verify receipt read-only; never re-begin the write.
-            if kind == 'snapshot':
-                try:
-                    final = self.post({'action': 'snapshot_info'})
-                except RuntimeFailure:
-                    # Preserve the non-repeatable commit result when the
-                    # read-only state probe is itself unavailable or locked.
-                    raise commit_error from None
-                if final.get('generation') == expected_generation:
-                    raise RuntimeFailure('Privater Snapshot-Abschluss nicht bestätigt.') from None
-            else:
-                try:
-                    final = self.post(dict(action='media_info', object_id=payload['object_id'],
-                                           filename=payload['filename'], sha256=sha))
-                except RuntimeFailure as receipt_error:
-                    # A missing receipt proves that the media commit did not
-                    # complete. Preserve the primary commit status instead of
-                    # masking it with the expected read-only 404.
-                    if receipt_error.status == 404:
-                        raise commit_error from None
-                    raise
-        if final.get('sha256') != sha or final.get('bytes') != size:
-            raise RuntimeFailure('Privater Upload nicht vollständig bestätigt.')
+            if commit_error.status == 409:
+                raise
+            failure = commit_error
+            final = self._commit_receipt(payload, commit_error)
+        if (final.get('exists', True) is not True
+                or final.get('sha256') != sha or type(final.get('bytes')) is not int
+                or final['bytes'] != size):
+            raise failure from None
+        if kind == 'snapshot':
+            generation = final.get('generation')
+            if (not isinstance(generation, str) or not re.fullmatch(r'[0-9a-f]{32}', generation)
+                    or generation == expected_generation):
+                raise failure from None
         return final
+
+    def _commit_receipt(self, payload, error):
+        """Poll only the read endpoint. Never replay a possibly accepted write."""
+        snapshot = payload['kind'] == 'snapshot'
+        request = ({'action': 'snapshot_info'} if snapshot else
+                   dict(action='media_info', object_id=payload['object_id'],
+                        filename=payload['filename'], sha256=payload['sha256']))
+        ambiguous = error.status is None or 500 <= error.status < 600
+        for attempt in range(PRIVATE_RETRY_ATTEMPTS):
+            if attempt:
+                time.sleep(min(2 ** (attempt - 1), PRIVATE_RETRY_MAX_DELAY))
+            try:
+                info = self._probe(request)
+            except RuntimeFailure as probe_error:
+                status = probe_error.status
+                error.readback = 'missing' if status == 404 else 'unavailable'
+                if ambiguous and (status is None or status in (404, 409) or 500 <= status < 600):
+                    continue
+                break
+            if not ambiguous:
+                break
+            error.readback = 'mismatch'
+            if snapshot:
+                if info.get('exists') is False:
+                    error.readback = 'missing'
+                    continue
+                if info.get('exists') is not True:
+                    break
+                if info.get('generation') == payload['expected_generation']:
+                    error.readback = 'unchanged'
+                    continue
+            return info
+        raise error from None
 
     def ensure_media(self, path, key, known=None):
         """Safe retry of a staged migration: skip only a verified exact object."""
@@ -330,7 +359,8 @@ class Client:
             if error.status != 404:
                 raise
         else:
-            if info.get('sha256') != sha or info.get('bytes') != size:
+            if (info.get('exists', True) is not True or info.get('sha256') != sha
+                    or type(info.get('bytes')) is not int or info['bytes'] != size):
                 raise RuntimeFailure('Bestehendes privates Medium nicht vollständig bestätigt.')
             return info
         return self.upload(path, 'media', key=key)

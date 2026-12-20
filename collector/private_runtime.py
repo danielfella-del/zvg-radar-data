@@ -39,11 +39,13 @@ PART = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,159}')
 class RuntimeFailure(RuntimeError):
     """Messages must contain only fixed labels and safe numeric status codes."""
 
-    def __init__(self, message, status=None, operation=None):
+    def __init__(self, message, status=None, operation=None, *, reason=None, attempts=None):
         super().__init__(message)
         self.status = status
         self.operation = operation
         self.readback = None
+        self.reason = reason
+        self.attempts = attempts
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -109,6 +111,7 @@ def media_reference(value):
 
 class Client:
     def __init__(self, post=None, token=None):
+        self._http = post is None
         self.post = post or self._make_post(token or os.environ.get('ZVGPRO_DB_SYNC_TOKEN', ''))
         # Receipt polling owns the entire read budget, including transport retries.
         self._probe = post or partial(self.post, attempts=1)
@@ -119,13 +122,13 @@ class Client:
             raise RuntimeFailure('Privater Laufzeitzugang fehlt.')
         opener = urllib.request.build_opener(NoRedirect())
 
-        def post(payload, *, attempts=PRIVATE_RETRY_ATTEMPTS):
+        def post(payload, *, attempts=PRIVATE_RETRY_ATTEMPTS, before_last=None):
             body = json.dumps(dict(protocol=PROTOCOL, **payload), separators=(',', ':'), allow_nan=False).encode()
             if len(body) > 96 * 1024:
                 raise RuntimeFailure('Privates Transportlimit überschritten.')
             action = payload['action']
             non_idempotent = action in ('upload_begin', 'upload_commit', 'activate')
-            last_status = None
+            last_status = reason = None
             for attempt in range(attempts):
                 req = urllib.request.Request(ENDPOINT, data=body, method='POST', headers={
                     'X-ZVGPro-Sync-Token': token, 'Content-Type': 'application/json',
@@ -144,6 +147,7 @@ class Client:
                 except urllib.error.HTTPError as error:
                     status = error.code
                     last_status = status
+                    reason = 'http'
                     error.close()
                     # The server reports transient storage-lock contention as
                     # HTTP 409. Retry it only for reads whose protocol has no
@@ -154,15 +158,26 @@ class Client:
                     if (status < 500 and not retryable_lock) or non_idempotent:
                         raise RuntimeFailure(f'Privater Speicher HTTP {status}.', status=status,
                                              operation=action) from None
-                except (OSError, ValueError, http.client.HTTPException, urllib.error.URLError):
+                except (OSError, ValueError, http.client.HTTPException, urllib.error.URLError) as error:
                     last_status = None
+                    cause = error.reason if isinstance(error, urllib.error.URLError) else error
+                    if isinstance(cause, TimeoutError):
+                        reason = 'timeout'
+                    elif isinstance(cause, http.client.HTTPException):
+                        reason = 'http_protocol'
+                    elif isinstance(cause, ValueError):
+                        reason = 'invalid_json'
+                    else:
+                        reason = 'network'
                     if non_idempotent:
                         raise RuntimeFailure('Private Operation ohne bestätigte Antwort.',
                                              operation=action) from None
                 if attempt + 1 < attempts:
                     time.sleep(min(2 ** attempt, PRIVATE_RETRY_MAX_DELAY))
+                    if before_last and attempt + 2 == attempts and reason != 'invalid_json':
+                        before_last()
             raise RuntimeFailure('Privater Speicher nicht erreichbar.', status=last_status,
-                                 operation=action)
+                                 operation=action, reason=reason, attempts=attempts)
         return post
 
     def health(self, require_active=True):
@@ -175,28 +190,60 @@ class Client:
 
     def snapshot(self):
         info = self.post({'action': 'snapshot_info'})
-        if info.get('exists') is not True or not re.fullmatch(r'[0-9a-f]{32}', str(info.get('generation', ''))):
-            raise RuntimeFailure('Kein gültiger privater Ausgangsbestand.')
+        if (info.get('exists') is not True or not isinstance(info.get('generation'), str)
+                or not re.fullmatch(r'[0-9a-f]{32}', info['generation'])
+                or info.get('content_sha256', info.get('sha256')) != info.get('sha256')):
+            raise RuntimeFailure('Kein gültiger privater Ausgangsbestand.', operation='snapshot_info', reason='identity')
         raw = self._download(dict(action='snapshot_chunk', generation=info['generation']), info, MAX_SNAPSHOT)
         return raw, info
 
+    def _recheck_snapshot(self, info):
+        for attempt in range(2):
+            try:
+                current = self._probe({'action': 'snapshot_info'})
+                break
+            except RuntimeFailure as error:
+                error.attempts = attempt + 1
+                if attempt or error.reason not in ('timeout', 'network', 'http_protocol', 'http'):
+                    raise
+                time.sleep(PRIVATE_RETRY_MAX_DELAY)
+        if (current.get('exists') is not True or current.get('generation') != info['generation']
+                or type(current.get('bytes')) is not int or current['bytes'] != info['bytes']
+                or current.get('sha256') != info['sha256']
+                or current.get('content_sha256', info['sha256']) != info['sha256']):
+            raise RuntimeFailure('Privater Ausgangsbestand geändert.', operation='snapshot_info', reason='identity')
+
     def _download(self, request, info, limit, target=None):
         total = info.get('bytes')
-        if type(total) is not int or not 0 < total <= limit or not HASH.fullmatch(str(info.get('sha256', ''))):
+        if (type(total) is not int or not 0 < total <= limit
+                or not isinstance(info.get('sha256'), str) or not HASH.fullmatch(info['sha256'])):
             raise RuntimeFailure('Ungültige private Objektmetadaten.')
         result, sha, offset = bytearray(), hashlib.sha256(), 0
+        read = self.post
+        if request['action'] == 'snapshot_chunk' and self._http:
+            # Once per download, revalidate the snapshot to wait out an outage before
+            # spending the last of eight attempts on the exact same block.
+            def recheck():
+                nonlocal read
+                read = self.post
+                self._recheck_snapshot(info)
+
+            read = partial(self.post, before_last=recheck)
         while offset < total:
-            reply = self.post(dict(request, offset=offset))
+            reply = read(dict(request, offset=offset))
             try:
                 chunk = base64.b64decode(reply.get('data', ''), validate=True)
             except (ValueError, TypeError):
-                raise RuntimeFailure('Ungültige private Übertragungsdaten.') from None
-            if (reply.get('offset') != offset or reply.get('bytes') != len(chunk)
+                raise RuntimeFailure('Ungültige private Übertragungsdaten.', operation=request['action'], reason='integrity') from None
+            if (type(reply.get('offset')) is not int or reply['offset'] != offset
+                    or type(reply.get('bytes')) is not int or reply['bytes'] != len(chunk)
+                    or type(reply.get('total_bytes')) is not int
+                    or reply.get('content_sha256', info['sha256']) != info['sha256']
                     or not 0 < len(chunk) <= CHUNK_BYTES or reply.get('total_bytes') != total
                     or reply.get('sha256') != digest(chunk) or offset + len(chunk) > total
                     or reply.get('eof') is not (offset + len(chunk) == total)
                     or ('generation' in request and reply.get('generation') != request['generation'])):
-                raise RuntimeFailure('Private Übertragungsprüfung fehlgeschlagen.')
+                raise RuntimeFailure('Private Übertragungsprüfung fehlgeschlagen.', operation=request['action'], reason='integrity')
             sha.update(chunk)
             if target:
                 target.write(chunk)
@@ -204,7 +251,7 @@ class Client:
                 result.extend(chunk)
             offset += len(chunk)
         if sha.hexdigest() != info['sha256']:
-            raise RuntimeFailure('Privater Gesamthash stimmt nicht überein.')
+            raise RuntimeFailure('Privater Gesamthash stimmt nicht überein.', operation=request['action'], reason='integrity')
         return bytes(result)
 
     def media(self, path, sha256, destination):

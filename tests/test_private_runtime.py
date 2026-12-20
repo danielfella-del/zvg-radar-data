@@ -791,6 +791,73 @@ class RuntimeTests(unittest.TestCase):
                 pipeline.main(['update'])
         self.assertFalse(output.exists())
 
+    def test_sync_rechecks_only_the_pinned_snapshot_before_last_chunk_attempt(self):
+        self.store.raw = json.dumps(dict(self.payload(), meta={'padding': 'x' * 65536})).encode()
+        self.store.generation = 'a' * 32
+        os.environ['PRIVATE_RUNTIME_ROOT'] = str(Path('runtime').resolve())
+        os.environ['PRIVATE_RUNTIME_PUBLISHED_GENERATION'] = self.store.generation
+        os.environ['PRIVATE_RUNTIME_PUBLISHED_SHA256'] = runtime.digest(self.store.raw)
+        os.environ['ZVGPRO_DB_SYNC_TOKEN'] = 'synthetic-only'
+
+        for case in ('recover', 'generation', 'sha256', 'bytes', 'timeout', 'corrupt', 'conflict', 'json'):
+            with self.subTest(case=case):
+                calls, blocks = [], []
+                stdout, stderr = io.StringIO(), io.StringIO()
+
+                def respond(request, timeout):
+                    msg = json.loads(request.data)
+                    action = msg['action']
+                    calls.append(action)
+                    self.assertIn(action, ('health', 'publication_policy', 'snapshot_info', 'snapshot_chunk'))
+                    if action == 'snapshot_chunk' and msg['offset']:
+                        blocks.append(msg)
+                        if case == 'conflict':
+                            raise urllib.error.HTTPError('https://example.invalid', 409, 'private', {}, io.BytesIO())
+                        if case == 'json':
+                            return io.BytesIO(b'private')
+                        if len(blocks) < 8 or case == 'timeout':
+                            raise urllib.error.URLError(TimeoutError('private'))
+                    reply = self.store.post(msg)
+                    if action == 'snapshot_info' and blocks:
+                        if case == 'recover' and calls.count(action) == 2:
+                            raise ConnectionResetError('private')
+                        if case in ('generation', 'sha256', 'bytes'):
+                            reply[case] = {'generation': 'b' * 32, 'sha256': '0' * 64,
+                                           'bytes': len(self.store.raw) + 1}[case]
+                    if case == 'corrupt' and action == 'snapshot_chunk' and blocks:
+                        reply['content_sha256'] = '0' * 64
+                    return io.BytesIO(json.dumps(dict(reply, ok=True)).encode())
+
+                with patch.object(runtime.urllib.request, 'build_opener') as opener, \
+                        patch.object(runtime.time, 'sleep') as sleep, patch.object(pipeline, 'sync') as sync, \
+                        contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    opener.return_value.open.side_effect = respond
+                    if case == 'recover':
+                        pipeline.main(['sync'])
+                        sync.assert_called_once_with(self.store.raw)
+                        self.assertEqual(sleep.call_count, 8)
+                    else:
+                        with self.assertRaises(runtime.RuntimeFailure) as caught:
+                            pipeline.main(['sync'])
+                        pipeline.report_failure(caught.exception)
+                        sync.assert_not_called()
+                        self.assertNotIn('private_sync_snapshot', stdout.getvalue())
+                        report = json.loads(stderr.getvalue().splitlines()[-1])
+                        self.assertEqual(report['stage'], 'snapshot_download')
+                        if case == 'conflict':
+                            self.assertEqual(report['http_status'], 409)
+                        else:
+                            reason = {'timeout': 'timeout', 'json': 'invalid_json', 'corrupt': 'integrity'}
+                            self.assertEqual(report['reason'], reason.get(case, 'identity'))
+                            if case in ('timeout', 'json'):
+                                self.assertEqual(report['attempts'], 8)
+                self.assertNotIn('synthetic-only', stdout.getvalue() + stderr.getvalue())
+                self.assertEqual(calls.count('snapshot_info'), {'recover': 3, 'conflict': 1, 'json': 1}.get(case, 2))
+                expected = 7 if case in ('generation', 'sha256', 'bytes') else 1 if case == 'conflict' else 8
+                self.assertEqual(len(blocks), expected)
+                self.assertEqual(blocks[0]['offset'], 65536)
+                self.assertEqual(blocks, [blocks[0]] * expected)
+
     def test_delayed_old_producer_syncs_current_export_not_old_snapshot(self):
         old = json.dumps(self.payload()).encode()
         current = json.dumps(dict(self.payload(), meta={'count':500, 'version':'current'})).encode()

@@ -75,8 +75,12 @@ def report_failure(error):
         frame = frame.tb_next
     print('::error::Private Verarbeitung fehlgeschlagen; kein bestätigter Abschluss.', file=sys.stderr)
     extra = {}
-    if operation == 'upload_commit' and error.readback in ('missing', 'unavailable', 'unchanged', 'mismatch'):
+    if operation == 'upload_commit' and error.readback in ('missing', 'unavailable', 'unchanged', 'mismatch', 'unbound'):
         extra['readback'] = error.readback
+        if type(error.probes) is int and 1 <= error.probes <= 8:
+            extra['readback_attempts'] = error.probes
+        if type(error.probe_status) is int and 100 <= error.probe_status <= 599:
+            extra['readback_http_status'] = error.probe_status
     print(json.dumps({'private_runtime_failure': True, 'stage': _diagnostic_stage if _diagnostic_stage in DIAGNOSTIC_STAGES else 'unknown',
                       'operation': operation, 'exception': kind, 'source': source,
                       'line': line, 'http_status': status, **extra}), file=sys.stderr)

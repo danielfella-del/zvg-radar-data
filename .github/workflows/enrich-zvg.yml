@@ -25,7 +25,8 @@ jobs:
       generation: ${{ steps.published_snapshot.outputs.generation }}
       sha256: ${{ steps.published_snapshot.outputs.sha256 }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Leave room for bounded snapshot confirmation and cleanup.
+    timeout-minutes: 45
     steps:
       - name: Nur Pipeline-Code laden
         uses: actions/checkout@v4

@@ -16,10 +16,9 @@ jobs:
         run: |
           set -u
           probe() {
-            local name="$1" url="$2" metrics rc
-            metrics="$(curl -s -o /dev/null --retry 0 --connect-timeout 9 --max-time 12 --proto '=https' -w 'http=%{http_code} dns=%{time_namelookup} tcp=%{time_connect} tls=%{time_appconnect} first_byte=%{time_starttransfer} total=%{time_total}' "$url")"
-            rc=$?
+            local name="$1" url="$2" metrics rc=0
+            metrics="$(curl -s -o /dev/null --retry 0 --connect-timeout 9 --max-time 12 --proto '=https' -w 'http=%{http_code} dns=%{time_namelookup} tcp=%{time_connect} tls=%{time_appconnect} first_byte=%{time_starttransfer} total=%{time_total}' "$url")" || rc=$?
             printf '%s exit=%s %s\n' "$name" "$rc" "$metrics"
           }
-          probe justiz 'https://www.zvg-portal.de/robots.txt'
           probe eigenes_hosting 'https://zvgpro.de/robots.txt'
+          probe justiz 'https://www.zvg-portal.de/robots.txt'

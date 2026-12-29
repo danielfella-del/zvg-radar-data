@@ -1,0 +1,25 @@
+name: ZVG network phase diagnostic
+on:
+  push:
+    branches: [diagnostics/zvg-source-20261229]
+    paths: [.github/workflows/diagnose-zvg-network-phase.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'danielfella-del/zvg-radar-data' && github.ref == 'refs/heads/diagnostics/zvg-source-20261229' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Compare ordinary public connections, no retries or publication
+        shell: bash
+        run: |
+          set -u
+          probe() {
+            local name="$1" url="$2" metrics rc
+            metrics="$(curl -s -o /dev/null --retry 0 --connect-timeout 9 --max-time 12 --proto '=https' -w 'http=%{http_code} dns=%{time_namelookup} tcp=%{time_connect} tls=%{time_appconnect} first_byte=%{time_starttransfer} total=%{time_total}' "$url")"
+            rc=$?
+            printf '%s exit=%s %s\n' "$name" "$rc" "$metrics"
+          }
+          probe justiz 'https://www.zvg-portal.de/robots.txt'
+          probe eigenes_hosting 'https://zvgpro.de/robots.txt'

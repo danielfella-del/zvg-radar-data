@@ -1,0 +1,147 @@
+name: ZVG Berlin single transport smoke
+on:
+  push:
+    branches: [diagnostics/zvg-source-20261229]
+    paths: [.github/workflows/diagnose-zvg-transport-smoke.yml]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.repository == 'danielfella-del/zvg-radar-data' && github.ref == 'refs/heads/diagnostics/zvg-source-20261229' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 94f6b6373a69def588406e1d8e38f91270eacd12
+          persist-credentials: false
+          sparse-checkout: collector
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --disable-pip-version-check -r collector/requirements.txt
+      - name: One public Berlin search, counts only
+        shell: bash
+        run: |
+          export PYTHONPATH="$PWD/collector"
+          timeout --kill-after=3s 35s python -u - <<'EOF_PY'
+          """One fixed public search endpoint. Candidate only, no publication or persistence."""
+          from dataclasses import dataclass
+          from time import monotonic, sleep
+          import re
+          from collections.abc import Mapping
+          from urllib.parse import parse_qs, urljoin, urlsplit
+
+          import collect
+          import requests
+          from bs4 import BeautifulSoup
+
+          MAX_BYTES=12_000_000
+          ROUTE='https://www.zvg-portal.de/index.php?button=Suchen&all=1'
+          HEADERS={'User-Agent':'ZVGPro search collector (+https://zvgpro.de/)','Accept':'text/html,application/xhtml+xml','Referer':'https://www.zvg-portal.de/index.php?button=Termine+suchen'}
+
+          @dataclass(frozen=True)
+          class EmptyContract:
+              # Must be supplied only after review against an observed official empty
+              # search response. The repository has no such verified contract yet.
+              result_selector:str
+              marker_selector:str
+              marker_text:str
+              state_attribute:str
+
+          @dataclass(frozen=True)
+          class SearchResult:
+              status:str
+              rows:tuple=()
+
+          def classify(raw, code, empty_contract=None, parse=collect.parse_search_html):
+              try:
+                  soup=BeautifulSoup(collect.decode_document(raw),'html.parser')
+                  rows=parse(raw,code)
+                  links=soup.find_all('a',href=re.compile(r'button=showZvg',re.I))
+                  if rows:
+                      if not links or any(not isinstance(row, Mapping) or row.get('state_code') != code or not row.get('id') for row in rows):
+                          return SearchResult('unverified_layout')
+                      expected = set()
+                      for link in links:
+                          url = urlsplit(urljoin(ROUTE, link['href']))
+                          q = parse_qs(url.query)
+                          ids = q.get('zvg_id', [])
+                          if (url.scheme, url.netloc, url.path) != ('https', 'www.zvg-portal.de', '/index.php') or len(ids) != 1 or q.get('land_abk', [code]) != [code]:
+                              return SearchResult('unverified_layout')
+                          expected.add(f'{code}-{ids[0]}')
+                      found = {row['id'] for row in rows}
+                      if len(found) != len(rows) or not expected <= found or any(row['id'] not in expected and row.get('cancelled') is not True for row in rows):
+                          return SearchResult('unverified_layout')
+                      return SearchResult('verified_rows',tuple(rows))
+                  if empty_contract and not links:
+                      roots=soup.select(empty_contract.result_selector)
+                      if len(roots)==1 and roots[0].get(empty_contract.state_attribute)==code:
+                          markers=roots[0].select(empty_contract.marker_selector)
+                          if len(markers)==1 and ' '.join(markers[0].stripped_strings)==empty_contract.marker_text:
+                              return SearchResult('verified_empty')
+                  return SearchResult('unverified_layout')
+              except Exception:
+                  return SearchResult('unverified_layout')
+
+          def search(session,code,deadline,empty_contract=None,clock=monotonic,timeout=(8,20)):
+              if code not in collect.STATES or clock()>=deadline:
+                  return SearchResult('invalid_state' if code not in collect.STATES else 'budget_exhausted')
+              left=deadline-clock()
+              if left<=0:
+                  return SearchResult('budget_exhausted')
+              payload={'ger_name':'-- Alle Amtsgerichte --','order_by':'2','land_abk':code,'ger_id':'0',
+                       **dict.fromkeys('az1 az2 az3 az4 art obj str hnr plz ort ortsteil vtermin btermin'.split(),'')}
+              try:
+                  with session.post(ROUTE,data=payload,headers=HEADERS,timeout=(min(8,timeout[0],left),min(20,timeout[1],left)),
+                                    allow_redirects=False,stream=True) as response:
+                      status=response.status_code
+                      if status in {401,403,429}: return SearchResult('access_denied')
+                      if 300<=status<400: return SearchResult('unexpected_redirect')
+                      if status!=200: return SearchResult('http_error')
+                      content_type=response.headers.get('Content-Type','').split(';',1)[0].strip().lower()
+                      if content_type not in {'text/html','application/xhtml+xml'}: return SearchResult('unexpected_content')
+                      body=bytearray()
+                      for chunk in response.iter_content(chunk_size=32_768):
+                          if clock()>=deadline: return SearchResult('budget_exhausted')
+                          body.extend(chunk)
+                          if len(body)>MAX_BYTES: return SearchResult('body_limit')
+                      candidate=classify(bytes(body),code,empty_contract)
+                      return candidate if clock()<deadline else SearchResult('budget_exhausted')
+              except requests.exceptions.ConnectTimeout:
+                  return SearchResult('connect_timeout')
+              except requests.exceptions.ReadTimeout:
+                  return SearchResult('read_timeout')
+              except requests.exceptions.RequestException:
+                  return SearchResult('transport_error')
+
+          def serial(session,codes,budget=180,pause=0.7,empty_contract=None,clock=monotonic,wait=sleep):
+              codes=tuple(codes)
+              if not codes or any(c not in collect.STATES for c in codes) or len(set(codes))!=len(codes) or not 0<budget<=240 or pause<0.7:
+                  raise ValueError('invalid plan')
+              deadline=clock()+budget
+              observations={}
+              for i,c in enumerate(codes):
+                  if i and deadline-clock()>pause: wait(pause)
+                  elif i: observations[c]=SearchResult('budget_exhausted'); break
+                  observations[c]=search(session,c,deadline,empty_contract,clock)
+                  if observations[c].status not in {'verified_rows','verified_empty'}:
+                      break
+              return observations
+
+
+          def fetch_state(session, code, timeout=(8,20)):
+              """Runner contract. Only reviewed official empty proof could enable empty."""
+              if len(timeout)!=2 or any(not 0<x<=20 for x in timeout):
+                  return "invalid_budget", []
+              result=search(session,code,monotonic()+sum(timeout),timeout=timeout)
+              return result.status,list(result.rows)
+
+          if __name__ == '__main__':
+              import json
+              started = monotonic()
+              with requests.Session() as session:
+                  kind, rows = fetch_state(session, 'be')
+              print(json.dumps({'state':'be','status':kind,'count':len(rows),'elapsed_s':round(monotonic()-started,3)}))
+              raise SystemExit(0 if kind == 'verified_rows' else 2)
+          EOF_PY

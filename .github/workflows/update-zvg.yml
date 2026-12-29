@@ -1,4 +1,4 @@
-name: ZVG Daten stündlich aktualisieren
+name: ZVG Daten manuell aktualisieren
 
 on:
   workflow_dispatch:
@@ -8,8 +8,7 @@ on:
         required: false
         default: false
         type: boolean
-  schedule:
-    - cron: '17 * * * *'
+  # Scheduled collection and its DB sync run together on the hosting server.
 
 permissions:
   contents: read

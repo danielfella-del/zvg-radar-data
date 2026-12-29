@@ -15,8 +15,7 @@ on:
     secrets:
       ZVGPRO_DB_SYNC_TOKEN:
         required: true
-  schedule:
-    - cron: '7,22,37,52 * * * *'
+  # Keep direct producer calls and manual recovery. The host owns the scheduled sync.
 
 permissions:
   contents: read

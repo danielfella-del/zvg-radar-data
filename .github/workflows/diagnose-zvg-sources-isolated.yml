@@ -1,0 +1,92 @@
+name: Isolierter ZVG-Quellentest
+
+on:
+  push:
+    branches:
+      - diagnostics/zvg-source-20261229
+    paths:
+      - .github/workflows/diagnose-zvg-sources-isolated.yml
+
+permissions:
+  contents: read
+
+jobs:
+  no_publication:
+    if: github.repository == 'danielfella-del/zvg-radar-data' && github.ref == 'refs/heads/diagnostics/zvg-source-20261229' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 94f6b6373a69def588406e1d8e38f91270eacd12
+          persist-credentials: false
+          sparse-checkout: collector
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --disable-pip-version-check -r collector/requirements.txt
+      - name: Quellabruf ohne Veröffentlichung prüfen
+        shell: bash
+        run: |
+          env -i PATH="$PATH" HOME="$HOME" PYTHONUNBUFFERED=1 timeout --signal=INT --kill-after=5s 420s python - <<'PYTHON'
+          """Read-only public-source reproduction; production clients are never imported."""
+          import contextlib
+          import io
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          import time
+          from tempfile import TemporaryDirectory
+          from tempfile import gettempdir
+
+          CODE = Path.cwd() / "collector"
+          sys.path.insert(0, str(CODE))
+          import collect
+
+          def run(output):
+              real_out = sys.stdout
+
+              def emit(**info):
+                  print(json.dumps(info), file=real_out, flush=True)
+
+              def wrap(name, fn, label=None, size=len):
+                  def measured(*args):
+                      phase = {"phase": name}
+                      if label is not None:
+                          phase["state"] = label(args)
+                      start = time.monotonic()
+                      emit(**phase, status="started")
+                      try:
+                          result = fn(*args)
+                      except Exception as exc:
+                          emit(**phase, status="error", kind=type(exc).__name__, elapsed_s=round(time.monotonic()-start, 3))
+                          raise
+                      done = {"count": size(result)} if size is not None else {}
+                      emit(**phase, status="ok", elapsed_s=round(time.monotonic()-start, 3), **done)
+                      return result
+                  return measured
+
+              collect.request_state = wrap("portal_state", collect.request_state, lambda a: a[1])
+              collect.load_postcode_centroids = wrap("postcode_source", collect.load_postcode_centroids)
+              collect.preserve_enrichment = wrap("prior_merge", collect.preserve_enrichment, size=None)
+              sys.argv = ["collect.py", "--output", str(output)]
+              start = time.monotonic()
+              with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                  rc = collect.main()
+              counts = {}
+              if rc == 0:
+                  data = json.loads(output.read_text())
+                  counts = {"counts": data["meta"]["count"], "states_ok": sum(s["ok"] for s in data["meta"]["states"].values())}
+              emit(phase="collector", status="ok" if not rc else "error", exit_code=rc,
+                   elapsed_s=round(time.monotonic()-start, 3), **counts)
+              return rc
+
+          if __name__ == "__main__":
+              # Use an in-memory filesystem and a private directory: no notice records
+              # are committed, persisted to the workspace, uploaded or emitted.
+              if not os.path.isdir("/dev/shm") or not os.access("/dev/shm", os.W_OK):
+                  sys.exit("Isolated in-memory storage unavailable")
+              with TemporaryDirectory(prefix="zvg-volatile-", dir="/dev/shm") as temp:
+                  sys.exit(run(Path(temp) / "auctions.json"))
+          PYTHON

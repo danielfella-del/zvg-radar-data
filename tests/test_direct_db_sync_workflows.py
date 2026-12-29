@@ -85,10 +85,9 @@ class WorkflowGraphTests(unittest.TestCase):
         for name in ('migrate-private-runtime.yml', 'diagnose-media.yml', 'diagnose-zvg.yml', 'diagnose-zvgpro-sync.yml', 'heartbeat.yml'):
             self.assertEqual(workflow(name)['concurrency'], expected)
 
-    def test_schedule_manual_and_trust_boundary_preserved(self):
+    def test_host_collects_and_syncs_while_enrichment_keeps_its_schedule(self):
         wf = workflow('sync-zvgpro-db.yml')
-        self.assertEqual(set(wf['on']), {'workflow_dispatch', 'workflow_call', 'schedule'})
-        self.assertEqual(wf['on']['schedule'], [{'cron': '7,22,37,52 * * * *'}])
+        self.assertEqual(set(wf['on']), {'workflow_dispatch', 'workflow_call'})
         inputs = wf['on']['workflow_call']['inputs']
         self.assertEqual(set(inputs), {'published_generation', 'published_sha256'})
         self.assertTrue(all(v['required'] == 'true' and v['type'] == 'string' for v in inputs.values()))
@@ -97,8 +96,8 @@ class WorkflowGraphTests(unittest.TestCase):
         for condition in ("github.repository == 'danielfella-del/zvg-radar-data'", "github.ref == 'refs/heads/main'", "github.event_name == 'schedule'", "github.event_name == 'workflow_dispatch'"):
             self.assertIn(condition, gate)
         self.assertNotIn('workflow_run', gate)
-        for name, minute in [('update-zvg.yml', '17'), ('enrich-zvg.yml', '37')]:
-            self.assertEqual(workflow(name)['on']['schedule'], [{'cron': minute + ' * * * *'}])
+        self.assertEqual(set(workflow('update-zvg.yml')['on']), {'workflow_dispatch'})
+        self.assertEqual(workflow('enrich-zvg.yml')['on']['schedule'], [{'cron': '37 * * * *'}])
         self.assertEqual(set(workflow('backfill-documents.yml')['on']), {'workflow_dispatch'})
 
     def test_all_checkouts_are_read_only_code_and_local_state_is_removed(self):

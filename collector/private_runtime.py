@@ -23,6 +23,9 @@ PRIVATE_RETRY_ATTEMPTS = 8
 PRIVATE_RETRY_MAX_DELAY = 30
 PRIVATE_REQUEST_TIMEOUT = 90
 PRIVATE_COMMIT_TIMEOUT = 300
+# Eight single reads, spread over 150s even if the writer lock fails fast.
+SNAPSHOT_RECEIPT_DELAYS = (0, 3, 9, 18, 30, 30, 30, 30)
+SNAPSHOT_RECEIPT_TIMEOUT = 15
 PRIVATE_LOCK_RETRY_ACTIONS = frozenset((
     'health', 'publication_policy', 'snapshot_info',
     'media_info', 'media_list', 'media_chunk',
@@ -44,6 +47,8 @@ class RuntimeFailure(RuntimeError):
         self.status = status
         self.operation = operation
         self.readback = None
+        self.probes = 0
+        self.probe_status = None
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -133,6 +138,8 @@ class Client:
                 })
                 try:
                     timeout = PRIVATE_COMMIT_TIMEOUT if action in ('upload_commit', 'activate') else PRIVATE_REQUEST_TIMEOUT
+                    if action == 'snapshot_info' and attempts == 1:
+                        timeout = SNAPSHOT_RECEIPT_TIMEOUT
                     with opener.open(req, timeout=timeout) as response:
                         raw = response.read(512 * 1024 + 1)
                     if len(raw) > 512 * 1024:
@@ -283,6 +290,11 @@ class Client:
         if (not isinstance(upload_id, str) or not re.fullmatch(r'[0-9a-f]{32}', upload_id)
                 or type(server_chunk_bytes) is not int or not 1 <= server_chunk_bytes <= CHUNK_BYTES):
             raise RuntimeFailure('Privater Upload wurde nicht gültig begonnen.')
+        pending = begin.get('pending_generation')
+        if kind == 'snapshot' and 'pending_generation' in begin:
+            if (not isinstance(pending, str) or not re.fullmatch(r'[0-9a-f]{32}', pending)
+                    or pending in (expected_generation, upload_id)):
+                raise RuntimeFailure('Ungültige reservierte Generation.', operation='upload_begin')
         # Keep JSON request bodies comfortably below the application and hosting
         # transport limits. 49152 bytes encode to exactly 65536 Base64 bytes.
         upload_chunk_bytes = min(server_chunk_bytes, UPLOAD_CHUNK_BYTES)
@@ -298,10 +310,16 @@ class Client:
         try:
             final = self.post(dict(action='upload_commit', upload_id=upload_id))
         except RuntimeFailure as commit_error:
-            if commit_error.status == 409:
+            if commit_error.status == 409 or (kind == 'snapshot' and commit_error.status is not None
+                                              and commit_error.status < 500):
                 raise
             failure = commit_error
             final = self._commit_receipt(payload, commit_error)
+            # Legacy servers can confirm a direct commit, but a current hash
+            # alone cannot tie an ambiguous response to this particular write.
+            if kind == 'snapshot' and pending is None:
+                failure.readback = 'unbound'
+                raise failure from None
         if (final.get('exists', True) is not True
                 or final.get('sha256') != sha or type(final.get('bytes')) is not int
                 or final['bytes'] != size):
@@ -309,7 +327,8 @@ class Client:
         if kind == 'snapshot':
             generation = final.get('generation')
             if (not isinstance(generation, str) or not re.fullmatch(r'[0-9a-f]{32}', generation)
-                    or generation == expected_generation):
+                    or generation == expected_generation
+                    or (pending is not None and generation != pending)):
                 raise failure from None
         return final
 
@@ -322,11 +341,14 @@ class Client:
         ambiguous = error.status is None or 500 <= error.status < 600
         for attempt in range(PRIVATE_RETRY_ATTEMPTS):
             if attempt:
-                time.sleep(min(2 ** (attempt - 1), PRIVATE_RETRY_MAX_DELAY))
+                delay = SNAPSHOT_RECEIPT_DELAYS[attempt] if snapshot else min(2 ** (attempt - 1), PRIVATE_RETRY_MAX_DELAY)
+                time.sleep(delay)
+            error.probes = attempt + 1
+            error.probe_status = None
             try:
                 info = self._probe(request)
             except RuntimeFailure as probe_error:
-                status = probe_error.status
+                status = error.probe_status = probe_error.status
                 error.readback = 'missing' if status == 404 else 'unavailable'
                 if ambiguous and (status is None or status in (404, 409) or 500 <= status < 600):
                     continue

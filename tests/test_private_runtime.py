@@ -58,7 +58,11 @@ class Store:
                 raise runtime.RuntimeFailure('Privater Speicher HTTP 409.')
             upload_id = f'{len(self.uploads)+1:032x}'
             self.uploads[upload_id] = dict(request, raw=b'')
-            return dict(upload_id=upload_id, chunk_bytes=65536)
+            reply = dict(upload_id=upload_id, chunk_bytes=65536)
+            if request['kind'] == 'snapshot':
+                reply['pending_generation'] = f'{len(self.uploads) + 100:032x}'
+                self.uploads[upload_id]['pending_generation'] = reply['pending_generation']
+            return reply
         if action == 'upload_chunk':
             item = self.uploads[request['upload_id']]
             raw = base64.b64decode(request['data'])
@@ -72,7 +76,7 @@ class Store:
             if item['kind'] == 'snapshot':
                 if item['expected_generation'] != self.generation:
                     raise runtime.RuntimeFailure('Privater Speicher HTTP 409.')
-                self.raw, self.generation = item['raw'], f'{len(self.uploads) + 100:032x}'
+                self.raw, self.generation = item['raw'], item['pending_generation']
                 reply = self.info()
                 del reply['exists']  # Only snapshot_info returns this field.
             else:
@@ -338,10 +342,79 @@ class RuntimeTests(unittest.TestCase):
                 patch.object(pipeline, 'run_update'), contextlib.redirect_stdout(io.StringIO()):
             pipeline.main(['update'])
         self.assertEqual(len(probes), 2)
-        sleep.assert_called_once_with(1)
+        sleep.assert_called_once_with(3)
         self.assertEqual([c['action'] for c in self.store.calls].count('upload_commit'), 1)
         self.assertEqual(output.read_text(), 'generation=' + self.store.generation +
                          '\nsha256=' + runtime.digest(self.store.raw) + '\n')
+
+    def test_producers_gate_outputs_on_reserved_generation(self):
+        os.environ['PRIVATE_RUNTIME_ROOT'] = str(Path('runtime').resolve())
+        for action in ('update', 'enrich'):
+            for case in ('late', 'absent', 'other', 'wrong_hash', 'conflict', 'exhausted',
+                         'legacy', 'legacy_direct', 'direct_mismatch', 'invalid'):
+                with self.subTest(action=action, case=case):
+                    store = Store()
+                    store.raw, store.generation = json.dumps(self.payload()).encode(), 'a' * 32
+                    old = store.info()
+                    output = Path(action + '-' + case).resolve()
+                    os.environ['GITHUB_OUTPUT'] = str(output)
+                    commits, probes = [], []
+
+                    def post(request):
+                        if request['action'] == 'upload_begin':
+                            begin = store.post(request)
+                            if case.startswith('legacy'):
+                                del begin['pending_generation']
+                            if case == 'invalid':
+                                begin['pending_generation'] = old['generation']
+                            return begin
+                        if request['action'] == 'upload_commit':
+                            commits.append(request)
+                            if case == 'conflict':
+                                raise runtime.RuntimeFailure('Conflict', status=409, operation='upload_commit')
+                            if case != 'absent':
+                                result = store.post(request)
+                                if case == 'legacy_direct':
+                                    return result
+                                if case == 'direct_mismatch':
+                                    return dict(result, generation='b' * 32)
+                            raise runtime.RuntimeFailure('Gateway', status=502, operation='upload_commit')
+                        if request['action'] == 'snapshot_info' and commits:
+                            self.assertFalse(output.exists())
+                            probes.append(request)
+                            if case == 'exhausted' or (case == 'late' and len(probes) < 8):
+                                raise runtime.RuntimeFailure('Locked', status=409, operation='snapshot_info')
+                            if case == 'other':
+                                return dict(store.info(), generation='b' * 32)
+                            if case == 'wrong_hash':
+                                return dict(store.info(), sha256='0' * 64)
+                        return store.post(request)
+
+                    with patch.object(pipeline, 'Client', return_value=runtime.Client(post=post)), \
+                            patch.object(pipeline, 'run_' + action), patch.object(runtime.time, 'sleep') as sleep, \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        if case in ('late', 'legacy_direct'):
+                            pipeline.main([action])
+                            self.assertEqual(output.read_text(), 'generation=' + store.generation +
+                                             '\nsha256=' + runtime.digest(store.raw) + '\n')
+                        else:
+                            with self.assertRaises(runtime.RuntimeFailure) as caught:
+                                pipeline.main([action])
+                            self.assertFalse(output.exists())
+                            if case == 'exhausted':
+                                self.assertEqual(caught.exception.status, 502)
+                                self.assertEqual(caught.exception.probe_status, 409)
+                    self.assertEqual(len(commits), 0 if case == 'invalid' else 1)
+                    self.assertEqual(len(store.uploads), 1)
+                    if case in ('late', 'absent', 'exhausted'):
+                        self.assertEqual(len(probes), 8)
+                        self.assertEqual([c.args[0] for c in sleep.call_args_list], [3, 9, 18, 30, 30, 30, 30])
+                    elif case in ('conflict', 'legacy_direct', 'direct_mismatch', 'invalid'):
+                        self.assertFalse(probes)
+                    else:
+                        self.assertEqual(len(probes), 1)
+                    if case in ('absent', 'conflict', 'invalid'):
+                        self.assertEqual(store.info(), old)
 
     @patch.object(runtime.time, 'sleep')
     def test_media_commit_waits_for_visibility_without_replay(self, sleep):
